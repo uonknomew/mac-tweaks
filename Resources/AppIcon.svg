@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs>
+<path id="tile" d="M512 100 C784 100 814 106 870 161 C923 215 924 269 924 512 C924 755 923 809 870 863 C814 918 784 924 512 924 C240 924 210 918 154 863 C101 809 100 755 100 512 C100 269 101 215 154 161 C210 106 240 100 512 100Z"/>
+<clipPath id="body"><use xlink:href="#tile"/></clipPath>
+<linearGradient id="ocean" x2="0.26" y2="0.96"><stop offset="0" stop-color="#13cefc" stop-opacity="1"/><stop offset="0.25" stop-color="#1187ed" stop-opacity="1"/><stop offset="0.5" stop-color="#1156d9" stop-opacity="1"/><stop offset="0.75" stop-color="#0b2ca2" stop-opacity="1"/><stop offset="1" stop-color="#00135a" stop-opacity="1"/></linearGradient>
+<radialGradient id="sky" cx="0.18" cy="0.05" r="0.79"><stop offset="0" stop-color="#96ffff" stop-opacity=".9"/><stop offset="0.5" stop-color="#22e4ff" stop-opacity=".3"/><stop offset="1" stop-color="#13bfff" stop-opacity="0"/></radialGradient>
+<radialGradient id="aqua" cx="0.87" cy="1.08" r="0.54"><stop offset="0" stop-color="#31e6ff" stop-opacity=".85"/><stop offset="0.5" stop-color="#039bff" stop-opacity=".64"/><stop offset="1" stop-color="#026aff" stop-opacity="0"/></radialGradient>
+<linearGradient id="rim" x2="0" y2="1"><stop offset="0" stop-color="#eaffff" stop-opacity=".97"/><stop offset="0.3333333333333333" stop-color="#82cbff" stop-opacity=".12"/><stop offset="0.6666666666666666" stop-color="#5898ff" stop-opacity=".05"/><stop offset="1" stop-color="#a6faff" stop-opacity=".72"/></linearGradient>
+<linearGradient id="rail" x2="0" y2="1"><stop offset="0" stop-color="#00093b" stop-opacity="1"/><stop offset="0.5" stop-color="#032475" stop-opacity="1"/><stop offset="1" stop-color="#074193" stop-opacity="1"/></linearGradient>
+<linearGradient id="lip" x2="0" y2="1"><stop offset="0" stop-color="#002e6e" stop-opacity="1"/><stop offset="0.5" stop-color="#1552b1" stop-opacity=".24"/><stop offset="1" stop-color="#a9edff" stop-opacity=".97"/></linearGradient>
+<linearGradient id="ledge" x2="0" y2="1"><stop offset="0" stop-color="#fcffff" stop-opacity="1"/><stop offset="0.25" stop-color="#94defa" stop-opacity="1"/><stop offset="0.5" stop-color="#639dcb" stop-opacity="1"/><stop offset="0.75" stop-color="#396897" stop-opacity="1"/><stop offset="1" stop-color="#6baadc" stop-opacity="1"/></linearGradient>
+<linearGradient id="pearl" x2="0.15" y2="0.88"><stop offset="0" stop-color="#ffffff" stop-opacity="1"/><stop offset="0.3333333333333333" stop-color="#f4fbff" stop-opacity="1"/><stop offset="0.6666666666666666" stop-color="#d4e8fb" stop-opacity="1"/><stop offset="1" stop-color="#b0d8ff" stop-opacity="1"/></linearGradient>
+<linearGradient id="steel" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".98"/><stop offset="0.3333333333333333" stop-color="#ffffff" stop-opacity=".34"/><stop offset="0.6666666666666666" stop-color="#7ca3db" stop-opacity=".5"/><stop offset="1" stop-color="#ffffff" stop-opacity=".82"/></linearGradient>
+<linearGradient id="line" x2="0" y2="1"><stop offset="0" stop-color="#c3ffff" stop-opacity="1"/><stop offset="0.5" stop-color="#4feeff" stop-opacity="1"/><stop offset="1" stop-color="#0bb5ff" stop-opacity="1"/></linearGradient>
+<filter id="soft" x="-60%" y="-80%" width="220%" height="300%"><feGaussianBlur stdDeviation="13"/></filter><filter id="near" x="-60%" y="-80%" width="220%" height="300%"><feGaussianBlur stdDeviation="4"/></filter><filter id="haze" x="-60%" y="-80%" width="220%" height="300%"><feGaussianBlur stdDeviation="27"/></filter>
+<g id="knob">
+ <circle cy="23" r="89" fill="#00093a" opacity=".65" filter="url(#soft)"/>
+ <circle cy="13" r="86" fill="#001b50" opacity=".9" filter="url(#near)"/>
+ <circle cy="5" r="89" fill="url(#ledge)" stroke="url(#steel)" stroke-width="4"/>
+ <circle cy="-4" r="84" fill="url(#pearl)" stroke="url(#steel)" stroke-width="6"/>
+ <path d="M-78 -29 A81 81 0 0 1 77 -29 Q0 -2 -78 -29" fill="white" opacity=".26"/>
+</g>
+</defs>
+<use xlink:href="#tile" y="12" fill="#001341" opacity=".32" filter="url(#soft)"/>
+<g clip-path="url(#body)">
+ <use xlink:href="#tile" fill="url(#ocean)"/>
+ <use xlink:href="#tile" fill="url(#sky)"/>
+ <use xlink:href="#tile" fill="url(#aqua)"/>
+ <use xlink:href="#tile" fill="none" stroke="url(#rim)" stroke-width="15"/>
+ <g id="slider-1" transform="translate(0 308)">
+ <rect x="216" y="-44" width="592" height="91" rx="45" fill="url(#lip)"/>
+ <rect x="220" y="-41" width="584" height="80" rx="40" fill="url(#rail)"/>
+ <rect x="224" y="-34" width="434" height="70" rx="35" fill="url(#line)"/>
+ <rect x="232" y="-31" width="428" height="56" rx="28" fill="#b7ffff" opacity=".32" filter="url(#soft)"/>
+ <use xlink:href="#knob" x="656"/>
+</g>
+<g id="slider-2" transform="translate(0 512)">
+ <rect x="216" y="-44" width="592" height="91" rx="45" fill="url(#lip)"/>
+ <rect x="220" y="-41" width="584" height="80" rx="40" fill="url(#rail)"/>
+ <rect x="224" y="-34" width="145" height="70" rx="35" fill="url(#line)"/>
+ <rect x="232" y="-31" width="139" height="56" rx="28" fill="#b7ffff" opacity=".32" filter="url(#soft)"/>
+ <use xlink:href="#knob" x="367"/>
+</g>
+<g id="slider-3" transform="translate(0 716)">
+ <rect x="216" y="-44" width="592" height="91" rx="45" fill="url(#lip)"/>
+ <rect x="220" y="-41" width="584" height="80" rx="40" fill="url(#rail)"/>
+ <rect x="224" y="-34" width="356" height="70" rx="35" fill="url(#line)"/>
+ <rect x="232" y="-31" width="350" height="56" rx="28" fill="#b7ffff" opacity=".32" filter="url(#soft)"/>
+ <use xlink:href="#knob" x="578"/>
+</g>
+</g>
+</svg>

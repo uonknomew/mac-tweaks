@@ -1,0 +1,331 @@
+import AppKit
+import Darwin
+
+enum DockEdge: UInt32, CaseIterable {
+    case bottom = 2
+    case left = 3
+    case right = 4
+
+    var title: String {
+        switch self {
+        case .bottom: return "Bottom"
+        case .left: return "Left"
+        case .right: return "Right"
+        }
+    }
+
+    static func preferred(isBuiltIn: Bool, configured: DockEdge?, frame: CGRect,
+                          displayCount: Int, lowestLandscapeMidY: CGFloat?) -> DockEdge {
+        if isBuiltIn { return .bottom }
+        if let configured { return configured }
+        if frame.width < frame.height && displayCount > 1 { return .left }
+        if let lowestLandscapeMidY, frame.midY > lowestLandscapeMidY + 80 { return .right }
+        return .bottom
+    }
+
+    func distance(from point: CGPoint, to frame: CGRect) -> CGFloat {
+        switch self {
+        case .bottom: return point.y - frame.minY
+        case .left: return point.x - frame.minX
+        case .right: return frame.maxX - point.x
+        }
+    }
+
+    func pointBeyond(_ point: CGPoint, frame: CGRect) -> CGPoint {
+        switch self {
+        case .bottom: return CGPoint(x: point.x, y: frame.minY - 2)
+        case .left: return CGPoint(x: frame.minX - 2, y: point.y)
+        case .right: return CGPoint(x: frame.maxX + 2, y: point.y)
+        }
+    }
+}
+
+private struct DockOrientationBridge {
+    typealias Read = @convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt32>) -> Void
+    typealias Write = @convention(c) (UInt32, UInt32) -> Void
+    typealias AutoHide = @convention(c) () -> UInt8
+
+    let read: Read
+    let write: Write
+    let autoHide: AutoHide
+
+    init?() {
+        let library = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", RTLD_LAZY)
+        guard let library, let read = dlsym(library, "CoreDockGetOrientationAndPinning"),
+              let write = dlsym(library, "CoreDockSetOrientationAndPinning"),
+              let autoHide = dlsym(library, "CoreDockGetAutoHideEnabled") else { return nil }
+        self.read = unsafeBitCast(read, to: Read.self)
+        self.write = unsafeBitCast(write, to: Write.self)
+        self.autoHide = unsafeBitCast(autoHide, to: AutoHide.self)
+    }
+
+    var orientation: UInt32 {
+        var edge: UInt32 = 0
+        var pinning: UInt32 = 0
+        read(&edge, &pinning)
+        return edge
+    }
+}
+
+final class NativeDockEdges: NSObject, NSMenuDelegate {
+    private struct Assignment {
+        let identifier: String
+        let name: String
+        let frame: CGRect
+        let isBuiltIn: Bool
+        let edge: DockEdge
+    }
+
+    private static let configurationKey = "PerDisplayDockEdges"
+    private let bridge = DockOrientationBridge()
+    private let defaults = UserDefaults.standard
+    private let enabledKey = "PerDisplayDockEdgesEnabled"
+    private var timer: Timer?
+    private var baseline: UInt32?
+    private var mostRecentWrite: UInt32?
+    private var assignments: [Assignment] = []
+    private var armedDisplay: String?
+    private var lastPointer: CGPoint?
+    private var lastDisplay: String?
+    private var pendingDisplay: Assignment?
+    private var pendingSince: Date?
+    private var lastDismiss = Date.distantPast
+    private var tick = 0
+
+    /// The Dock side assigned to a display (same rules as the pointer tracking), for UI that should come out of it.
+    static func edge(for screen: NSScreen) -> DockEdge {
+        let screens = NSScreen.screens
+        let overrides = UserDefaults.standard.dictionary(forKey: configurationKey) ?? [:]
+        return assignment(for: screen, displayCount: screens.count, lowestLandscapeMidY: lowestLandscapeMidY(in: screens),
+                          overrides: overrides)?.edge ?? .bottom
+    }
+
+    private static func lowestLandscapeMidY(in screens: [NSScreen]) -> CGFloat? {
+        screens.filter { $0.frame.width >= $0.frame.height }.map { $0.frame.midY }.min()
+    }
+
+    private static func assignment(for screen: NSScreen, displayCount: Int, lowestLandscapeMidY: CGFloat?,
+                                   overrides: [String: Any]) -> Assignment? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+        let displayID = number.uint32Value
+        let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue()
+        let identifier = uuid.map { CFUUIDCreateString(nil, $0) as String } ?? "display-\(displayID)"
+        let isBuiltIn = CGDisplayIsBuiltin(displayID) != 0
+        let configured = (overrides[identifier] as? NSNumber).flatMap { DockEdge(rawValue: $0.uint32Value) }
+        let edge = DockEdge.preferred(isBuiltIn: isBuiltIn, configured: configured, frame: screen.frame,
+                                     displayCount: displayCount, lowestLandscapeMidY: lowestLandscapeMidY)
+        return Assignment(identifier: identifier, name: screen.localizedName, frame: screen.frame, isBuiltIn: isBuiltIn, edge: edge)
+    }
+
+    func start() {
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screensChanged),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        screensChanged()
+        if defaults.object(forKey: enabledKey) as? Bool ?? true { beginTracking() }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        if let bridge, let baseline, baseline != 0, bridge.orientation == mostRecentWrite {
+            bridge.write(baseline, 0)
+        }
+        resetTracking()
+        baseline = nil
+        mostRecentWrite = nil
+    }
+
+    private func beginTracking() {
+        guard let bridge, timer == nil else { return }
+        baseline = bridge.orientation
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.assignments.count > 1 {
+                self.trackPointer(to: NSEvent.mouseLocation)
+            } else if self.tick % 60 == 0, self.pendingDisplay == nil,
+                      let display = self.assignments.first, display.isBuiltIn {
+                // A disconnect can leave the Dock on the last external edge without any mouse movement.
+                self.pendingDisplay = display
+                self.flushPendingEdge(reason: "MacBook display only")
+            }
+            self.tick += 1
+            if self.pendingDisplay != nil, self.tick % 6 == 0 { self.flushPendingEdge(reason: "Dock hidden again") }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func screensChanged() {
+        let screens = NSScreen.screens
+        let lowestMidY = Self.lowestLandscapeMidY(in: screens)
+        let overrides = defaults.dictionary(forKey: Self.configurationKey) ?? [:]
+        assignments = screens.compactMap {
+            Self.assignment(for: $0, displayCount: screens.count, lowestLandscapeMidY: lowestMidY, overrides: overrides)
+        }
+        resetTracking()
+    }
+
+    private func resetTracking() {
+        armedDisplay = nil
+        lastPointer = nil
+        lastDisplay = nil
+        pendingDisplay = nil
+        pendingSince = nil
+        tick = 0
+    }
+
+    private func trackPointer(to point: CGPoint) {
+        guard lastPointer != point else { return }
+        lastPointer = point
+        guard let bridge,
+              let display = assignments.first(where: { $0.frame.contains(point) }) else {
+            armedDisplay = nil
+            return
+        }
+        // On entering another display, switch to its edge right away so a corner touch never reveals the old edge.
+        // Never while the Dock is showing something (revealed Dock, an open folder/stack): changing its side then
+        // re-lays it out mid-popup and it glitches. Wait until it is hidden again, then apply.
+        if lastDisplay != display.identifier {
+            lastDisplay = display.identifier
+            pendingDisplay = display
+            pendingSince = nil
+            flushPendingEdge(reason: "entered \(display.name)")
+        }
+        // Set the side just before the pointer reaches it so Dock can handle its own edge reveal.
+        guard display.edge.distance(from: point, to: display.frame) <= 8,
+              !assignments.contains(where: { $0.frame.contains(display.edge.pointBeyond(point, frame: display.frame)) }) else {
+            armedDisplay = nil
+            return
+        }
+        guard armedDisplay != display.identifier, bridge.autoHide() != 0 else { return }
+        armedDisplay = display.identifier
+        pendingDisplay = display
+        flushPendingEdge(reason: "armed on \(display.name)")
+    }
+
+    /// True while the Dock has anything on screen: the revealed Dock itself or a folder/stack popup. (Hidden auto-hide
+    /// Dock windows report off-screen; the desktop picture windows it owns are on a negative layer and ignored.)
+    private func dockIsShowing() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        return list.contains { w in
+            (w[kCGWindowOwnerName as String] as? String) == "Dock"
+                && (w[kCGWindowLayer as String] as? Int ?? -1) >= 0
+                && (w[kCGWindowAlpha as String] as? Double ?? 0) > 0.01
+        }
+    }
+
+    /// Collapse whatever the Dock has open. An open folder/stack is a child group of its Dock item; pressing that item again
+    /// closes it and the auto-hide Dock slides away. (Escape posted to the Dock does nothing for stacks.)
+    private func dismissDock() {
+        guard let pid = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" })?.processIdentifier else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        func attr(_ e: AXUIElement, _ n: String) -> CFTypeRef? {
+            var x: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, n as CFString, &x) == .success ? x : nil
+        }
+        var closed = false
+        let top = (attr(app, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+        for list in top where (attr(list, kAXRoleAttribute) as? String) == "AXList" {
+            for item in (attr(list, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
+                if let open = attr(item, kAXChildrenAttribute) as? [AXUIElement], !open.isEmpty {
+                    AXUIElementPerformAction(item, kAXPressAction as CFString)
+                    closed = true
+                }
+            }
+        }
+        if !closed {
+            let src = CGEventSource(stateID: .privateState)
+            for down in [true, false] { CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: down)?.postToPid(pid) }
+        }
+        mtlog("dock edges: left the display with the Dock open, collapsing it (\(closed ? "stack closed" : "escape"))")
+    }
+
+    /// Apply the wanted Dock side, or keep it pending while the Dock is busy.
+    private func flushPendingEdge(reason: String) {
+        guard let display = pendingDisplay, let bridge else { return }
+        let edge = display.edge
+        let autoHide = bridge.autoHide() != 0
+        if (!display.isBuiltIn && !autoHide) || bridge.orientation == edge.rawValue {
+            pendingDisplay = nil
+            pendingSince = nil
+            return
+        }
+        if autoHide && dockIsShowing() {
+            // Leaving the display with a folder/stack (or the Dock) open: collapse it, then switch sides once it's gone.
+            let now = Date()
+            let requestedAt = pendingSince ?? now
+            pendingSince = requestedAt
+            if now.timeIntervalSince(requestedAt) < 1.5 {
+                if now.timeIntervalSince(lastDismiss) > 0.3 { lastDismiss = now; dismissDock() }
+                return
+            }
+        }
+        pendingDisplay = nil
+        pendingSince = nil
+        bridge.write(edge.rawValue, 0)
+        mostRecentWrite = edge.rawValue
+        mtlog("dock edges: \(reason), dock side \(edge.title.lowercased())")
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let toggle = NSMenuItem(title: "Use display-specific edges", action: #selector(toggleTracking), keyEquivalent: "")
+        toggle.target = self
+        toggle.isEnabled = bridge != nil
+        toggle.state = timer == nil ? .off : .on
+        menu.addItem(toggle)
+        menu.addItem(.separator())
+        for display in assignments {
+            if display.isBuiltIn {
+                menu.addItem(NSMenuItem(title: "\(display.name) — \(display.edge.title)", action: nil, keyEquivalent: ""))
+                continue
+            }
+            let row = NSMenuItem(title: display.name, action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: display.name)
+            for edge in DockEdge.allCases {
+                let choice = NSMenuItem(title: edge.title, action: #selector(setEdge(_:)), keyEquivalent: "")
+                choice.representedObject = display.identifier
+                choice.tag = Int(edge.rawValue)
+                choice.target = self
+                choice.state = edge == display.edge ? .on : .off
+                submenu.addItem(choice)
+            }
+            row.submenu = submenu
+            menu.addItem(row)
+        }
+    }
+
+    @objc private func setEdge(_ item: NSMenuItem) {
+        guard let identifier = item.representedObject as? String,
+              assignments.contains(where: { $0.identifier == identifier && !$0.isBuiltIn }) else { return }
+        var settings = defaults.dictionary(forKey: Self.configurationKey) ?? [:]
+        settings[identifier] = item.tag
+        defaults.set(settings, forKey: Self.configurationKey)
+        screensChanged()
+    }
+
+    @objc private func toggleTracking() {
+        let turnOn = timer == nil
+        defaults.set(turnOn, forKey: enabledKey)
+        if turnOn { beginTracking() } else { stop() }
+    }
+}
+
+// For the settings window.
+extension NativeDockEdges {
+    struct DisplayEdge: Identifiable { let id: String; let name: String; let isBuiltIn: Bool; let edge: DockEdge }
+    var available: Bool { bridge != nil }
+    var tracking: Bool { timer != nil }
+    var displays: [DisplayEdge] { assignments.map { DisplayEdge(id: $0.identifier, name: $0.name, isBuiltIn: $0.isBuiltIn, edge: $0.edge) } }
+    func setTracking(_ on: Bool) { if on != tracking { toggleTracking() } }
+    func set(_ edge: DockEdge, for display: String) {
+        guard assignments.contains(where: { $0.identifier == display && !$0.isBuiltIn }) else { return }
+        var settings = defaults.dictionary(forKey: Self.configurationKey) ?? [:]
+        settings[display] = Int(edge.rawValue)
+        defaults.set(settings, forKey: Self.configurationKey)
+        screensChanged()
+    }
+}

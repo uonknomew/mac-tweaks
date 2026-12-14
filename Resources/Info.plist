@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Mac Tweaks</string>
+	<key>CFBundleExecutable</key>
+	<string>Mac Tweaks</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.uonknomew.mactweaks</string>
+	<key>CFBundleName</key>
+	<string>Mac Tweaks</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>6.0</string>
+	<key>CFBundleVersion</key>
+	<string>600</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Mac Tweaks presses play/pause in Spotify or Music when you press the play/pause key with the pointer over them.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>The Spotify bridge listens to Spotify’s audio only, to find the beat for a Spicetify extension. Nothing is recorded or saved.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Mac Tweaks reads your USB-connected iPhone as a capture device so its audio can play on this Mac. No video is requested or saved.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mac Tweaks reads the audio of your USB-connected iPhone so it can play on this Mac. Nothing is recorded or saved.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Mac Tweaks takes a still picture of a window so it can glide it into place, and of app windows for the switcher. Nothing is recorded or saved.</string>
+</dict>
+</plist>
