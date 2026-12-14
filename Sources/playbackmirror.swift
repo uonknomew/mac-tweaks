@@ -12,6 +12,9 @@ final class PlaybackMirror {
     func start() {
         guard enabled, service == nil else { return }
         guard let file = Bundle.main.path(forResource: "mirror", ofType: "py") else { status = "Missing mirror service"; return }
+        // without developer tools /usr/bin/python3 is only a stub that opens Apple's install dialog
+        guard ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/var/db/xcode_select_link/usr/bin/python3", "/Library/Developer/CommandLineTools/usr/bin/python3"]
+            .contains(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { status = "Needs Python 3 (Xcode command line tools)"; return }
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: ["/opt/homebrew/bin/python3","/usr/local/bin/python3","/usr/bin/python3"].first(where: { FileManager.default.isExecutableFile(atPath:$0) }) ?? "/usr/bin/python3")
         p.arguments = ["-I","-B",file,"--managed"]

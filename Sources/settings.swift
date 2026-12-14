@@ -78,7 +78,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
     var blurb: String {
         switch self {
-        case .general: "Mac Tweaks lives in the menu bar. Everything here works through Accessibility, which macOS asks you to allow once."
+        case .general: "Mac Tweaks lives in the menu bar. Most tweaks need Accessibility, which macOS asks you to allow once; a few ask for more when you switch them on."
         case .clips: "Everything you copy, one shortcut away."
         case .menubar: "Hide the icons you rarely need behind a chevron."
         case .windows: "Close what you point at, glide windows into place and tidy up tabs."
@@ -377,29 +377,37 @@ struct SettingsView: View {
 
         case .windows:
             TweakSection {
+                if !CGPreflightScreenCaptureAccess() {
+                    LabeledContent("Smooth window glides and switcher previews need Screen Recording") {
+                        Button("Allow…") {
+                            if !CGRequestScreenCaptureAccess() { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!) }
+                        }
+                    }
+                }
                 TweakRow(title: "Close and quit what you point at",
-                         detail: "In Mission Control, the Dock and the app switcher, ⌘W and ⌘Q (or middle-click and ⌘-middle-click) act on what is under the pointer. Middle clicks inside apps are left alone.",
+                         detail: "Point and press ⌘W or ⌘Q (or middle-click, ⌘-middle-click). In Mission Control and the app switcher ⌘W hides the app; on a Dock icon it closes its windows. ⌘Q quits. Middle clicks inside apps are left alone.",
                          on: m.key("hoverQuit"))
                 TweakRow(title: "Keep the search panel centred",
                          detail: "Apple's compact search panel (⌘Space) opens in the middle of the display your pointer is on, and goes back there after being dragged.",
+                         needs: "Needs macOS 27",
                          on: m.key("searchCenter"))
                 TweakRow(title: "Animate window snapping",
-                         detail: "Rectangle Pro's maximize and center shortcuts glide the window into place instead of jumping. Maximize twice to restore.",
+                         detail: "The window shortcuts you set in Rectangle Pro glide the window into place instead of jumping. Maximize twice to restore.",
                          needs: "Works with Rectangle Pro", status: a.windowMotion.status,
                          on: m.bind({ a.windowMotion.enabled }, { a.windowMotion.enabled = $0 }))
                 TweakRow(title: "Merge All Windows in Safari", detail: "Show a button in free toolbar space when Safari can combine its windows into tabs.", on: m.key("safariMerge"))
                 TweakRow(title: "Tab overview shortcuts",
-                         detail: "In Safari and Finder tab overview: ⌘W or a middle click closes the tab you point at, ⇧-click picks several, ⇧⌘Z brings closed ones back. Finder gets ⇧⌘\\ for its overview too.",
+                         detail: "In Safari and Finder tab overview: ⌘W or a middle click closes the tab you point at, ⇧-click picks several, ⇧⌘Z brings back ones closed in Safari. Finder gets ⇧⌘\\ for its overview too.",
                          on: m.key("nativeTabs"))
-                TweakRow(title: "Screenshot toolbar under the selection",
-                         detail: "After you drag an area with ⇧⌘5, its options bar moves right below that area instead of the bottom of the screen.",
+                TweakRow(title: "Screenshot toolbar where you let go",
+                         detail: "After you drag an area with ⇧⌘5, its options bar moves to where you let go of the drag instead of the bottom of the screen.",
                          on: m.key("screenshotPlacement"))
             }
 
         case .dock:
             TweakSection {
                 TweakRow(title: "Dock side per display",
-                         detail: "The Dock moves to the side you pick for the display your pointer is on.",
+                         detail: "The Dock moves to the side you pick for the display your pointer is on. External displays need the Dock set to hide, and a second display.",
                          needs: a.dockEdges.available ? nil : "Not available on this version of macOS",
                          on: m.bind({ a.dockEdges.tracking }, { a.dockEdges.setTracking($0) })) {
                     ForEach(a.dockEdges.displays) { d in
@@ -421,7 +429,7 @@ struct SettingsView: View {
         case .switcher:
             TweakSection {
                 TweakRow(title: "Cursor-following app switcher",
-                         detail: "⌘Tab opens a Liquid Glass switcher on the display your pointer is on, and the app you pick comes to that display. Hover a tile and press Q, H or W to quit, hide or close it.",
+                         detail: "⌘Tab opens a Liquid Glass switcher on the display your pointer is on, and a clicked app comes to that display; letting go of ⌘ or pressing ↩ takes the pointer to the app instead. Hover a tile and press Q to quit it, H or W to hide it.",
                          on: m.bind({ a.appSwitcher.enabled }, { a.appSwitcher.enabled = $0 }))
                 TweakRow(title: "Apple's ⌘Tab brings the window along",
                          detail: "With the switcher above off, the app you pick in the normal ⌘Tab still moves to the display your pointer is on.",
@@ -454,6 +462,9 @@ struct SettingsView: View {
                         }
                         .labelsHidden().fixedSize()
                     }
+                    if a.launcher.hotKeyMods == UInt32(cmdKey) {
+                        Text("⌘Space belongs to Spotlight until you turn that off in Keyboard Shortcuts.").font(.caption).foregroundStyle(Color.tweakDetail)
+                    }
                 }
                 TweakRow(title: "Web answers and suggestions",
                          detail: "Sends what you type in the launcher to Google (suggestions), Wikipedia, Open-Meteo (weather and places) and frankfurter.dev (currency). Off: nothing is sent while you type.",
@@ -481,7 +492,7 @@ struct SettingsView: View {
                          on: m.key("sideButtons"))
                 TweakRow(title: "Glass Ring",
                          detail: "Logi's Actions Ring redrawn in Liquid Glass, with the same actions and folders. Folders fan out when you rest on them; click to run.",
-                         needs: "Needs Logi Options+",
+                         needs: "Needs Logi Options+. Opens when you press both mouse side buttons, so keep Mouse side buttons on",
                          on: m.bind({ GlassRing.shared.enabled }, { GlassRing.shared.enabled = $0 }))
             }
             TweakSection("Keys") {
@@ -532,7 +543,7 @@ struct SettingsView: View {
                          status: a.downloadsSync.lastSummary,
                          on: m.bind({ a.downloadsSync.enabled }, { a.downloadsSync.enabled = $0 }))
                 TweakRow(title: "Clean up after uninstalled apps",
-                         detail: "When an app leaves Applications, its leftover support files and caches go to the Trash. Updates and Apple's own apps are skipped.",
+                         detail: "When an app leaves Applications, its leftover support files and caches go to the Trash. Updates and Apple's own apps are skipped. Sandbox containers need Full Disk Access.",
                          status: a.janitor.status,
                          on: m.bind({ a.janitor.enabled }, { a.janitor.enabled = $0 }))
                 TweakRow(title: "No Game Mode rocket",
@@ -574,7 +585,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private let model: SettingsModel
     init(app: App) { model = SettingsModel(app: app) }
 
-    func show() {
+    func show(page: SettingsPage = .general) {
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 620),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -584,7 +595,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.toolbarStyle = .unified
-            w.contentViewController = NSHostingController(rootView: SettingsView(m: model))
+            w.contentViewController = NSHostingController(rootView: SettingsView(m: model, page: page))
             w.setContentSize(NSSize(width: 760, height: 620))
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -669,8 +680,14 @@ struct MenuBarSettings: View {
                     .font(.callout).foregroundStyle(Color.tweakDetail)
             } else {
                 TweakRow(title: "Hide menu-bar icons",
-                         detail: "Click the chevron to show them, ⌥-click to show everything, right-click for the Mac Tweaks menu.",
-                         on: m.bind({ h.enabled }, { Feature.set("menuBarHider", $0); $0 ? h.start() : h.stop() })) {
+                         detail: "Click the chevron to show them, ⌥-click to show everything, right-click for the Mac Tweaks menu. The first time asks for one folder and may restart Mac Tweaks.",
+                         on: m.bind({ h.enabled }, { on in
+                             if on { RunLoop.main.perform { h.turnOn(); m.objectWillChange.send() } }
+                             else { Feature.set("menuBarHider", false); h.stop() }
+                         })) {
+                    if !h.running {
+                        LabeledContent("Needs the Control Center settings folder") { Button("Allow Access…") { m.write { h.turnOn() } } }
+                    }
                     LabeledContent("Hide again after") {
                         Slider(value: Binding(get: { h.rehide }, set: { v in m.write { h.rehide = v }; m.objectWillChange.send() }), in: 1...10, step: 0.5).frame(width: 160)
                         Text(String(format: "%.1f s", h.rehide)).monospacedDigit()

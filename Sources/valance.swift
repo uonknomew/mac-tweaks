@@ -69,6 +69,7 @@ final class MenuBarHider: NSObject {
         guard enabled, item == nil else { return }
         do { try nativeVisibility.recover() }
         catch { vlog("no access to the menu-bar settings yet: \(error.localizedDescription)"); return }
+        d.removeObject(forKey: "menuBarRestarted")
         let it = NSStatusBar.system.statusItem(withLength: 24)     // fixed: switching symbols must not nudge it
         it.autosaveName = Self.chevronName
         it.button?.target = self
@@ -109,6 +110,26 @@ final class MenuBarHider: NSObject {
         if let it = item { NSStatusBar.system.removeStatusItem(it) }
         item = nil
         onRunning?(false)
+    }
+
+    /// Switched on in Settings. macOS keeps its menu-bar switches in Control Center's folder, so the first time asks for that one folder.
+    func turnOn() {
+        do { try nativeVisibility.recover() }
+        catch {
+            NSApp.activate(ignoringOtherApps: true)
+            // already granted and restarted once, and it still fails: say why instead of asking again
+            if d.bool(forKey: "menuBarRestarted") {
+                d.removeObject(forKey: "menuBarRestarted"); Feature.set("menuBarHider", false)
+                NSAlert(error: error).runModal(); return
+            }
+            do { guard try nativeAccess.requestAccess() else { return } }
+            catch { vlog("access: \(error.localizedDescription)"); NSAlert(error: error).runModal(); return }
+            Feature.set("menuBarHider", true)
+            do { try nativeVisibility.recover() }          // a refused folder is remembered until the app restarts
+            catch { d.set(true, forKey: "menuBarRestarted"); relaunchMacTweaks(page: .menubar); return }
+        }
+        Feature.set("menuBarHider", true)
+        start()
     }
 
     /// Gives every switch back (quitting Mac Tweaks must not leave icons hidden).

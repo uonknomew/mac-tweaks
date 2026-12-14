@@ -11,21 +11,21 @@ Small fixes for the parts of macOS that almost work the way you want. One menu b
 ### Windows & Tabs
 | | |
 |---|---|
-| **Close what you point at** | In Mission Control (macOS 27), the ⌘Tab switcher and the Dock, ⌘W and ⌘Q (or middle-click and ⌘-middle-click) act on the item under the pointer. Middle clicks inside apps are left alone. |
+| **Close what you point at** | Point at something and press ⌘W or ⌘Q (or middle-click, ⌘-middle-click). In Mission Control (macOS 27) and the ⌘Tab switcher, ⌘W hides that app and ⌘Q quits it; on a Dock icon, ⌘W closes its windows. Middle clicks inside apps are left alone. |
 | **Animated snapping** | The window shortcuts you set in Rectangle Pro are taken over and glide the window into place. Maximize twice to restore. |
-| **Tab overview shortcuts** | In Safari and Finder tab overview, ⌘W or a middle click closes the tab you point at, ⇧-click picks several, ⇧⌘Z brings them back. |
-| **Screenshot toolbar** | The ⇧⌘5 options bar sits right under the area you dragged. |
+| **Tab overview shortcuts** | In Safari and Finder tab overview, ⌘W or a middle click closes the tab you point at, ⇧-click picks several, ⇧⌘Z brings back ones closed in Safari. |
+| **Screenshot toolbar** | The ⇧⌘5 options bar appears where you let go of the drag. |
 
 ### Dock
 | | |
 |---|---|
-| **Dock side per display** | The Dock goes to the side you pick for the display your pointer is on. |
+| **Dock side per display** | The Dock goes to the side you pick for the display your pointer is on (needs a second display; external ones also need the Dock set to hide). |
 | **Gap fix** | A hidden Dock that still keeps windows away from its edge (a macOS bug) gets restarted. |
 
 ### App Switcher and Launcher
 | | |
 |---|---|
-| **Cursor-following ⌘Tab** | A Liquid Glass switcher on the display your pointer is on; the app you pick comes to that display. Hover a tile and press Q, H or W. |
+| **Cursor-following ⌘Tab** | A Liquid Glass switcher on the display your pointer is on; a clicked app comes to that display, while letting go of ⌘ takes the pointer to the app. Hover a tile and press Q to quit, H or W to hide. |
 | **Glass Launcher** | ⌥Space (and ⌥⌘E for emoji). Apps, files, emoji, sums and units from one bar; ⌘K for actions. Currency, weather, world time, Wikipedia and search suggestions need **Web answers and suggestions** switched on. |
 | **Glass shine on Raycast** | A glass rim and sheen over Raycast's window. |
 
@@ -33,14 +33,14 @@ Small fixes for the parts of macOS that almost work the way you want. One menu b
 | | |
 |---|---|
 | **Clipboard history** | ⌥⌘C raises a column of what you copied; click pastes, with optional paste animations. Off until you switch it on. |
-| **Hide menu-bar icons** | A chevron hides the icons you pick; the Input menu and Music Recognition can tuck away when idle. |
+| **Hide menu-bar icons** | A chevron hides the icons you pick (the first time, it asks for the Control Center settings folder); the Input menu and Music Recognition can tuck away when idle. |
 
 ### Mouse & Keys
 | | |
 |---|---|
 | **Play/pause follows the pointer** | The play/pause key controls the player under the pointer: Spotify, Music, a video or a YouTube tab. |
-| **Side buttons** | For mice whose side buttons type ⌘[ and ⌘]: hold back and move to zoom or rotate, hold forward for gestures, press both for the ring. |
-| **Glass Ring** | Logi's Actions Ring redrawn in Liquid Glass, with your own Logi Options+ actions and folders. |
+| **Side buttons** | For mice whose side buttons type ⌘[ and ⌘]: hold back and move to zoom or rotate, hold forward for gestures, press both for Glass Ring (with it off, they send ⌃⌥⌘9 for your own shortcut). |
+| **Glass Ring** | Logi's Actions Ring redrawn in Liquid Glass, with your own Logi Options+ actions and folders. Opens with both side buttons, so **Side buttons** must be on. |
 | **Microphone key** | F5 cycles the microphone, hold it to pick from a wheel. ⌥F5 cycles the output. On a MacBook the moon (Do Not Disturb) key turns the built-in trackpad off and on, only while another mouse is connected. Off until you switch it on; adds its own key remaps and removes them when off or quit. |
 
 ### Sound, Files & Apps
@@ -71,7 +71,7 @@ Needs macOS 26 or later.
 
 1. Download **Mac-Tweaks-arm64.zip**, unzip it and move **Mac Tweaks** to Applications.
 2. Open it once. It is not notarized by Apple, so macOS blocks it: go to System Settings → Privacy & Security and press **Open Anyway**.
-3. Allow **Mac Tweaks** under Privacy & Security → Accessibility. For window glides and switcher previews, also add it by hand under Screen & System Audio Recording (the app does not ask).
+3. Allow **Mac Tweaks** under Privacy & Security → Accessibility. For smooth window glides and switcher previews, press **Allow…** on the Windows page of Settings (Screen Recording).
 
 ### From source
 
@@ -83,7 +83,7 @@ cd mac-tweaks
 ./build.sh --install
 ```
 
-Then allow **Mac Tweaks** in System Settings → Privacy & Security → Accessibility. The window capture used for gliding windows asks for Screen Recording the first time.
+Then allow **Mac Tweaks** in System Settings → Privacy & Security → Accessibility. For smooth window glides, also use **Allow…** on the Windows page of Settings.
 
 The build is signed ad hoc, so macOS asks for Accessibility again after every rebuild. Set `SIGN_IDENTITY` to your own signing identity to keep it:
 

@@ -54,6 +54,8 @@ final class DownloadsSync {
 
     func start() {
         guard enabled, stream == nil else { return }
+        // never invent the iCloud Drive folder: without it nothing would reach the phone
+        guard FileManager.default.fileExists(atPath: cloud.deletingLastPathComponent().path) else { lastSummary = "Turn on iCloud Drive, then switch this on again"; return }
         try? FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
         let me = Unmanaged.passUnretained(self).toOpaque()
         var ctx = FSEventStreamContext(version: 0, info: me, retain: nil, release: nil, copyDescription: nil)
@@ -86,7 +88,7 @@ final class DownloadsSync {
     // MARK: one pass
     func run() {
         guard enabled else { return }
-        guard let L = scan(local), let C = scan(cloud) else { mtlog("dlsync: a folder is unreadable, skipped (no changes made)"); return }
+        guard let L = scan(local), let C = scan(cloud) else { lastSummary = "A folder could not be read"; mtlog("dlsync: a folder is unreadable, skipped (no changes made)"); return }
         let known: [String: Item] = (try? JSONDecoder().decode([String: Item].self, from: Data(contentsOf: stateURL))) ?? [:]
         let firstRun = !FileManager.default.fileExists(atPath: stateURL.path)
         let now = Date().timeIntervalSince1970

@@ -497,7 +497,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #if PERSONAL
         startPersonal()   // tweaks for one particular Mac, kept out of the public source (Personal/)
         #endif
-        if !UserDefaults.standard.bool(forKey: "settingsWelcomed") {
+        if let name = UserDefaults.standard.string(forKey: "reopenSettings") {
+            UserDefaults.standard.removeObject(forKey: "reopenSettings")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.settings.show(page: SettingsPage.allCases.first { String(describing: $0) == name } ?? .general) }
+        } else if !UserDefaults.standard.bool(forKey: "settingsWelcomed") {
             UserDefaults.standard.set(true, forKey: "settingsWelcomed")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.settings.show() }
         }
@@ -529,7 +532,30 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func askAccessibility() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
+        guard !AXIsProcessTrusted() else { return }
+        // the event taps above were refused; once it is allowed, start over so they exist
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { timer in
+            guard AXIsProcessTrusted() else { return }
+            timer.invalidate()
+            mtlog("accessibility allowed: relaunching")
+            relaunchMacTweaks()
+        }
     }
+}
+
+/// Quits and opens again, running the normal quit cleanup first (when launchd runs us, it brings the app back).
+/// An open Settings window comes back on `page`.
+func relaunchMacTweaks(page: SettingsPage = .general) {
+    if NSApp.windows.contains(where: { $0.isVisible && $0.title == "Mac Tweaks" }) { UserDefaults.standard.set(String(describing: page), forKey: "reopenSettings") }
+    UserDefaults.standard.synchronize()
+    if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "com.uonknomew.mactweaks" {
+        NSApp.delegate?.applicationWillTerminate?(Notification(name: NSApplication.willTerminateNotification))
+        exit(1)
+    }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")     // opens the app again once this one is gone
+    p.arguments = ["-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$1\"", "\(getpid())", Bundle.main.bundlePath]
+    do { try p.run() } catch { mtlog("relaunch: \(error.localizedDescription)"); return }
+    NSApp.terminate(nil)
 }
 
 if CommandLine.arguments.contains("--check-keyboard-tweaks") {

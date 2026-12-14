@@ -126,6 +126,7 @@ final class History {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastCount else { return }
         lastCount = pb.changeCount
+        guard Clips.shared.enabled else { return }                                       // switched off: record nothing
         let types = pb.types ?? []
         if types.contains(History.ownType) { return }                                   // our own paste
         if History.isPrivate(types) { return }                                           // password managers and the like

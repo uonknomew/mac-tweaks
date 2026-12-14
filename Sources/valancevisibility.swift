@@ -63,7 +63,7 @@ final class NativeVisibility {
                 try store.write(document.settingAllowed(changes))
                 let verified = try TrackedApplicationsDocument(data: store.read()).states()
                 guard changes.allSatisfy({ verified[$0.key] == $0.value }) else {
-                    throw NSError(domain: "Valance", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not verify menu-bar visibility. Restart Valance to restore its switches."])
+                    throw NSError(domain: "Valance", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not verify menu-bar visibility. Restart Mac Tweaks to restore the switches."])
                 }
             }
             try save(next)
