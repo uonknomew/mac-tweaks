@@ -366,7 +366,7 @@ final class CursorAppSwitcher: NSObject {
                 var rows:[WindowChoice]=[]
                 for owner in group {
                     let root=AXUIElementCreateApplication(owner.processIdentifier)
-                    AXUIElementSetMessagingTimeout(root,0.12)
+                    AXUIElementSetMessagingTimeout(root,0.4)
                     for w in axAttr(root,kAXWindowsAttribute) as? [AXUIElement] ?? [] {
                         if work.isCancelled { return }
                         AXUIElementSetMessagingTimeout(w,0.12)
@@ -384,6 +384,17 @@ final class CursorAppSwitcher: NSObject {
                     }
                 }
                 // Pictures first, then the glass: a card must never show a stand-in icon and swap it a moment later.
+                if rows.isEmpty {
+                    let onScreen=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+                    for info in onScreen {
+                        guard (info[kCGWindowLayer as String] as? Int) == 0, let pid=info[kCGWindowOwnerPID as String] as? pid_t,
+                              let owner=group.first(where: { $0.processIdentifier == pid }),
+                              let id=info[kCGWindowNumber as String] as? CGWindowID, let dictionary=info[kCGWindowBounds as String] as? NSDictionary,
+                              let bounds=CGRect(dictionaryRepresentation:dictionary), bounds.width >= 120, bounds.height >= 80,
+                              ((info[kCGWindowAlpha as String] as? CGFloat) ?? 1) > 0.1 else { continue }
+                        rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(pid),title:owner.localizedName ?? "Window",minimized:false,size:bounds.size,id:id))
+                    }
+                }
                 let none=rows.isEmpty
                 if none, let owner=group.first {
                     rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(owner.processIdentifier),title:"No open windows",minimized:false,size:CGSize(width:4,height:3),id:0))
@@ -514,14 +525,14 @@ final class CursorAppSwitcher: NSObject {
         if thumbnails.count > 80 { let shown=Set(rows.map(\.id)); thumbnails=thumbnails.filter { shown.contains($0.key) } }
         for (i,item) in rows.enumerated() {
             let frame=layout.cards[i]
-            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
+            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.id == 0 || item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
             groupPictures[item.id]=picture
             content.addSubview(card)
             choiceViews.append(card)
             choiceRects.append(frame)
         }
         groupContent?.removeFromSuperview()
-        content.alphaValue=1
+        content.alphaValue=fresh ? 1 : 0
         // stays centred while the sheet reshapes around it
         content.setFrameOrigin(NSPoint(x:(host.bounds.width-content.frame.width)/2,y:0))
         content.autoresizingMask=[.minXMargin,.maxXMargin]
@@ -535,6 +546,7 @@ final class CursorAppSwitcher: NSObject {
         animate(fresh ? 0.22 : 0.18) {
             panel.animator().setFrame(place.frame,display:true)
             panel.animator().alphaValue=1
+            content.animator().alphaValue=1
         }
         updateGroup(state.pointer)
     }
