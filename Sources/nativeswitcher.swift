@@ -327,7 +327,7 @@ final class CursorAppSwitcher: NSObject {
         let frame=surface.panel.frame
         let visible=state.screen.visibleFrame
         let x=min(visible.maxX-panel.frame.width-8,max(visible.minX+8,frame.minX+area.midX-panel.frame.width/2))
-        let y=frame.maxY+7
+        let y=min(frame.maxY+7,visible.maxY-panel.frame.height-8)
         let origin = magnifyPortrait ? NSPoint(x:frame.maxX+8,y:min(visible.maxY-panel.frame.height-8,max(visible.minY+8,frame.minY+area.midY-panel.frame.height/2))) : NSPoint(x:x,y:y)
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
         let hit=groupHit(point)
@@ -339,6 +339,10 @@ final class CursorAppSwitcher: NSObject {
     private func showGroup(_ rows:[WindowChoice]) {
         guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference),
               let state=session,let surface else { return }
+        // The selection may have moved while the windows were being listed. Never put up a list that has
+        // no tile to sit on: it would stay where nothing moves or closes it. The next tick asks again.
+        guard fadingPanel == nil, state.apps[state.selection.index].processIdentifier == groupOwner,
+              surface.hitAreas[state.selection.index] != nil else { groupOwner=nil; return }
         let visible=state.screen.visibleFrame
         let room=magnifyPortrait ? visible.height-30 : visible.maxY-surface.panel.frame.maxY-24
         let available = magnifyPortrait ? visible.maxX-surface.panel.frame.maxX-20 : visible.width-40
@@ -411,6 +415,7 @@ final class CursorAppSwitcher: NSObject {
         }
         groupPanel=panel
         updateGroup(state.pointer)
+        guard groupPanel === panel else { return }
         panel.alphaValue=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1:0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in ctx.duration=0.13;panel.animator().alphaValue=1 }
