@@ -23,7 +23,11 @@ final class NoRocket {
         set { UserDefaults.standard.set(newValue, forKey: "noRocket") }
     }
     func start() {
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.check() }
+        // off the main thread: a slow accessibility answer here would freeze the switcher and every panel
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            guard let self, self.enabled else { return }
+            DispatchQueue.global(qos: .utility).async { self.check() }
+        }
     }
     func check() {
         guard enabled else { return }

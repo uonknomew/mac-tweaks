@@ -47,15 +47,29 @@ final class RaycastShine {
         panel?.orderOut(nil); shown = false
     }
 
+    private let windows = DispatchQueue(label: "mactweaks.raycastshine", qos: .userInitiated)
+    private var looking = false
+
+    /// The window list comes from the window server and can take seconds on a busy Mac, so never on the main thread.
     private func tick() {
-        if let w = find() { show(w) } else { hide() }
-        let busy = shown || Date() < fastUntil
-        if busy != fast { schedule(fast: busy) }
+        guard !looking else { return }
+        looking = true
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        windows.async { [weak self] in
+            let found = self?.find(top: top)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.looking = false
+                guard self.timer != nil else { return }
+                if let w = found { self.show(w) } else { self.hide() }
+                let busy = self.shown || Date() < self.fastUntil
+                if busy != self.fast { self.schedule(fast: busy) }
+            }
+        }
     }
 
-    private func find() -> (frame: NSRect, layer: Int, id: CGWindowID)? {
+    private func find(top: CGFloat) -> (frame: NSRect, layer: Int, id: CGWindowID)? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        let top = NSScreen.screens.first?.frame.maxY ?? 0
         for w in list {
             guard (w[kCGWindowOwnerName as String] as? String) == "Raycast",
                   let layer = w[kCGWindowLayer as String] as? Int, layer > 0, layer < 25,

@@ -386,7 +386,7 @@ final class CursorAppSwitcher: NSObject {
                 // Pictures first, then the glass: a card must never show a stand-in icon and swap it a moment later.
                 let none=rows.isEmpty
                 if none, let owner=group.first {
-                    rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(owner.processIdentifier),title:"\(owner.localizedName ?? "App"), no open windows",minimized:true,size:CGSize(width:4,height:3),id:0))
+                    rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(owner.processIdentifier),title:"No open windows",minimized:false,size:CGSize(width:4,height:3),id:0))
                 }
                 let results=rows
                 let shots=Shots(), pending=DispatchGroup()
@@ -522,6 +522,9 @@ final class CursorAppSwitcher: NSObject {
         }
         groupContent?.removeFromSuperview()
         content.alphaValue=1
+        // stays centred while the sheet reshapes around it
+        content.setFrameOrigin(NSPoint(x:(host.bounds.width-content.frame.width)/2,y:0))
+        content.autoresizingMask=[.minXMargin,.maxXMargin]
         host.addSubview(content)
         groupContent=content
         groupLens=lens
