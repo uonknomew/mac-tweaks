@@ -2,13 +2,13 @@ import AppKit
 
 /// The ⌘Tab window previews: one card per window (title above a large thumbnail), rows centred.
 enum SwitcherPreviews {
-    static let pad: CGFloat = 12, gap: CGFloat = 8, inset: CGFloat = 8, titleRoom: CGFloat = 24
+    static let pad: CGFloat = 12, gap: CGFloat = 8, inset: CGFloat = 8, titleRoom: CGFloat = 28
 
     /// Card frames (bottom-left origin) for windows of the given width/height ratios, as large as fits.
     static func layout(aspects: [CGFloat], maxWidth: CGFloat, maxHeight: CGFloat) -> (size: NSSize, cards: [NSRect]) {
-        var thumb: CGFloat = 230
+        var thumb: CGFloat = 360
         while true {
-            let widths = aspects.map { min(maxWidth - 2 * pad, min(380, max(150, thumb * $0)) + 2 * inset) }
+            let widths = aspects.map { min(maxWidth - 2 * pad, min(600, max(220, thumb * $0)) + 2 * inset) }
             var rows: [[Int]] = [[]], used: CGFloat = 0
             for (i, w) in widths.enumerated() {
                 if !rows[rows.count - 1].isEmpty, used + gap + w > maxWidth - 2 * pad { rows.append([]); used = 0 }
@@ -52,7 +52,7 @@ enum SwitcherPreviews {
         label.layer?.shadowOpacity = 0.6
         label.layer?.shadowRadius = 3
         label.layer?.shadowOffset = .zero
-        label.frame = NSRect(x: inset, y: frame.height - inset - 18, width: frame.width - 2 * inset, height: 18)
+        label.frame = NSRect(x: inset, y: frame.height - inset - 20, width: frame.width - 2 * inset, height: 20)
         card.addSubview(label)
         let area = NSRect(x: inset, y: inset, width: frame.width - 2 * inset, height: frame.height - 2 * inset - titleRoom)
         let thumb = NSImageView(frame: image == nil ? area.insetBy(dx: area.width * 0.3, dy: area.height * 0.2) : area)

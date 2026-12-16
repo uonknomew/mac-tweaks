@@ -360,6 +360,7 @@ final class CursorAppSwitcher: NSObject {
             let token=groupGeneration
             let group=instances[pid] ?? [app]
             let capture = CGPreflightScreenCaptureAccess() ? Self.windowImage : nil
+            let known=Set(thumbnails.keys)
             var work:DispatchWorkItem!
             work=DispatchWorkItem { [weak self] in
                 var rows:[WindowChoice]=[]
@@ -383,6 +384,10 @@ final class CursorAppSwitcher: NSObject {
                     }
                 }
                 // Pictures first, then the glass: a card must never show a stand-in icon and swap it a moment later.
+                let none=rows.isEmpty
+                if none, let owner=group.first {
+                    rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(owner.processIdentifier),title:"\(owner.localizedName ?? "App"), no open windows",minimized:true,size:CGSize(width:4,height:3),id:0))
+                }
                 let results=rows
                 let shots=Shots(), pending=DispatchGroup()
                 if let capture { for row in results where row.id != 0 {
@@ -391,13 +396,13 @@ final class CursorAppSwitcher: NSObject {
                     }
                 } }
                 if work.isCancelled { return }
-                _=pending.wait(timeout:.now()+0.15)
+                if results.contains(where: { $0.id != 0 && !known.contains($0.id) }) { _=pending.wait(timeout:.now()+0.15) }
                 let pictures=shots.all
                 DispatchQueue.main.async {
                     guard let self else { return }
                     for (id,picture) in pictures { self.thumbnails[id]=NSImage(cgImage:picture,size:.zero) }
                     guard self.groupGeneration == token else { return }
-                    if results.isEmpty { self.clearGroup(); self.groupOwner=pid } else { self.showGroup(results) }
+                    self.showGroup(results)
                 }
                 // A slow window's picture arrives after the glass: it goes into the card that is waiting for it.
                 pending.notify(queue:.main) {
@@ -429,9 +434,9 @@ final class CursorAppSwitcher: NSObject {
     }
     private static func thumbnail(_ capture:WindowImageFn,_ id:CGWindowID,_ size:CGSize)->CGImage? {
         // Big windows at 1x: the card is no larger, and it is a quarter of the pixels.
-        let option:UInt32 = size.width >= 760 || size.height >= 460 ? 1 | 16 : 1 | 8
+        let option:UInt32 = size.width >= 1120 || size.height >= 720 ? 1 | 16 : 1 | 8
         guard let image=capture(.null,8,id,option)?.takeRetainedValue(), image.width>2, image.height>2 else { return nil }
-        let scale=min(1,760/CGFloat(image.width),460/CGFloat(image.height))
+        let scale=min(1,1120/CGFloat(image.width),720/CGFloat(image.height))
         let w=max(1,Int(CGFloat(image.width)*scale)), h=max(1,Int(CGFloat(image.height)*scale))
         guard let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         ctx.interpolationQuality = .medium
@@ -454,7 +459,8 @@ final class CursorAppSwitcher: NSObject {
         let visible=state.screen.visibleFrame
         let resting=surface.restingFrame
         let maxWidth=max(200, magnifyPortrait ? visible.maxX-resting.maxX-20 : visible.width-24)
-        let maxHeight=max(120, magnifyPortrait ? visible.height-24 : visible.maxY-resting.maxY-16)
+        var maxHeight=max(120, magnifyPortrait ? visible.height-24 : visible.maxY-resting.maxY-16)
+        if rows.first?.id == 0, rows.count == 1 { maxHeight=min(maxHeight,200) }
         var rows=rows
         func fit()->(size:NSSize,cards:[NSRect]) {
             SwitcherPreviews.layout(aspects: rows.map { $0.size.height > 0 ? $0.size.width/$0.size.height : 1.5 },maxWidth:maxWidth,maxHeight:maxHeight)
@@ -493,7 +499,6 @@ final class CursorAppSwitcher: NSObject {
         let content=NSView(frame:NSRect(x:(start.width-size.width)/2,y:0,width:size.width,height:size.height))
         content.autoresizingMask=[.minXMargin,.maxXMargin,.maxYMargin]
         content.wantsLayer=true
-        content.alphaValue=0
         let lens=NSView(frame:.zero)
         lens.wantsLayer=true
         lens.layer?.cornerRadius=16
@@ -506,7 +511,7 @@ final class CursorAppSwitcher: NSObject {
         choiceViews=[]
         choiceRects=[]
         groupPictures=[:]
-        if thumbnails.count > 60 { let shown=Set(rows.map(\.id)); thumbnails=thumbnails.filter { shown.contains($0.key) } }
+        if thumbnails.count > 80 { let shown=Set(rows.map(\.id)); thumbnails=thumbnails.filter { shown.contains($0.key) } }
         for (i,item) in rows.enumerated() {
             let frame=layout.cards[i]
             let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
@@ -515,10 +520,8 @@ final class CursorAppSwitcher: NSObject {
             choiceViews.append(card)
             choiceRects.append(frame)
         }
-        let old=groupContent
-        let same=groupShown == groupOwner && !fresh
-        groupShown=groupOwner
-        if same { content.alphaValue=1; old?.removeFromSuperview() }
+        groupContent?.removeFromSuperview()
+        content.alphaValue=1
         host.addSubview(content)
         groupContent=content
         groupLens=lens
@@ -526,12 +529,10 @@ final class CursorAppSwitcher: NSObject {
         groupAnchor=place.anchor
         groupHighlight=nil
         panel.orderFrontRegardless()
-        animate(fresh ? 0.25 : 0.22) {
+        animate(fresh ? 0.22 : 0.18) {
             panel.animator().setFrame(place.frame,display:true)
             panel.animator().alphaValue=1
-            content.animator().alphaValue=1
         }
-        animate(0.1,{ old?.animator().alphaValue=0 },done:{ DispatchQueue.main.async { old?.removeFromSuperview() } })
         updateGroup(state.pointer)
     }
     private func windowAction(_ i:Int,quit:Bool) {
@@ -676,6 +677,29 @@ final class CursorAppSwitcher: NSObject {
         guard session != nil, !engaged else { return }
         engaged = true
         scheduleRender()
+        prefetchPictures()
+    }
+
+    private func prefetchPictures() {
+        guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference), CGPreflightScreenCaptureAccess(),
+              let capture=Self.windowImage, let state=session else { return }
+        let pids=Set(state.apps.flatMap { instances[$0.processIdentifier] ?? [$0] }.map(\.processIdentifier))
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+            let all=CGWindowListCopyWindowInfo([.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+            let wanted:[(CGWindowID,CGSize)]=all.compactMap { info in
+                guard (info[kCGWindowLayer as String] as? Int) == 0, let pid=info[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                      let id=info[kCGWindowNumber as String] as? CGWindowID, let dictionary=info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds=CGRect(dictionaryRepresentation:dictionary), bounds.width >= 120, bounds.height >= 80 else { return nil }
+                return (id,bounds.size)
+            }
+            let shots=Shots()
+            DispatchQueue.concurrentPerform(iterations:min(wanted.count,40)) { i in
+                if let picture=Self.thumbnail(capture,wanted[i].0,wanted[i].1) { shots.put(wanted[i].0,picture) }
+            }
+            DispatchQueue.main.async {
+                for (id,picture) in shots.all { self?.thumbnails[id]=NSImage(cgImage:picture,size:.zero) }
+            }
+        }
     }
 
     /// Drive hover, magnification and drift from the display's own refresh (ProMotion included), not a fixed timer.
