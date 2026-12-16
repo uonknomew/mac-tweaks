@@ -272,7 +272,6 @@ final class CursorAppSwitcher: NSObject {
     }
     private let listing=DispatchQueue(label:"com.uonknomew.mactweaks.window-list",qos:.userInteractive)
     private var listingWork:DispatchWorkItem?
-    private var stalePanel:NSPanel?   // the last list stays up until the next one is ready, so nothing blinks
     private var groupScreen=NSRect.zero
     private var thumbnails:[CGWindowID:NSImage]=[:]
     private var instances:[pid_t:[NSRunningApplication]]=[:]
@@ -283,27 +282,67 @@ final class CursorAppSwitcher: NSObject {
     private var groupOwner:pid_t?
     private var groupGeneration=UUID()
     private var groupHighlight:Int?
+    // One sheet of glass for the whole switcher session: it grows out of the selected tile, reshapes itself
+    // from one app's windows to the next, and folds back toward the tile when the switcher closes.
+    private var groupContent:NSView?
+    private var groupFrame=NSRect.zero     // where the sheet is heading (it may still be animating)
+    private var groupAnchor=NSPoint.zero
+    private var groupLens:NSView?
+    private var groupPictures:[CGWindowID:NSImageView]=[:]
+    private var groupShown:pid_t?
+    /// The pointer is on the glass while the next app's cards are still on their way: such a click must do nothing.
+    private func overLoadingSheet(_ point:CGPoint)->Bool { choices.isEmpty && groupPanel?.frame.contains(cocoa(point)) == true }
+    private static let groupEase=CAMediaTimingFunction(controlPoints:0.16,0,0,1)
+    private var reduceMotion:Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private func animate(_ duration:TimeInterval,_ changes:()->Void,done:(@Sendable ()->Void)?=nil) {
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration=reduceMotion ? 0 : duration
+            ctx.timingFunction=Self.groupEase
+            ctx.allowsImplicitAnimation=true
+            changes()
+        },completionHandler:done)
+    }
     private func clearGroup() {
         retireGroup()
-        stalePanel?.orderOut(nil)
-        stalePanel=nil
+        guard let panel=groupPanel else { return }
+        groupPanel=nil
+        groupContent=nil
+        groupLens=nil
+        groupShown=nil
+        groupPictures=[:]
+        let small=Self.seed(of:panel.frame,toward:groupAnchor,scale:0.9)
+        animate(0.15,{ panel.animator().setFrame(small,display:true); panel.animator().alphaValue=0 },done:{ DispatchQueue.main.async { panel.orderOut(nil) } })
     }
+    /// Stop listening to the current list. The glass stays where it is until the next list arrives.
     private func retireGroup() {
         listingWork?.cancel()
         listingWork=nil
         groupGeneration=UUID()
-        if let groupPanel { stalePanel?.orderOut(nil); stalePanel=groupPanel }
-        groupPanel=nil
         groupOwner=nil
         groupHighlight=nil
+        groupLens?.animator().alphaValue=0
         choices=[]
         choiceRects=[]
         choiceViews=[]
     }
+    private static func seed(of frame:NSRect,toward anchor:NSPoint,scale:CGFloat)->NSRect {
+        NSRect(x:anchor.x+(frame.minX-anchor.x)*scale,y:anchor.y+(frame.minY-anchor.y)*scale,width:frame.width*scale,height:frame.height*scale)
+    }
     private func groupHit(_ point:CGPoint)->Int? {
-        guard let panel=groupPanel else { return nil }
+        // Against what is drawn right now (the sheet may still be moving), never against where it is going.
+        guard let panel=groupPanel, let content=groupContent, panel.alphaValue > 0.5 else { return nil }
         let p=cocoa(point)
-        return choiceRects.firstIndex { $0.offsetBy(dx:panel.frame.minX,dy:panel.frame.minY).contains(p) }
+        return choiceRects.firstIndex { $0.offsetBy(dx:panel.frame.minX+content.frame.minX,dy:panel.frame.minY+content.frame.minY).contains(p) }
+    }
+    /// The sheet's resting place for a tile: above it, or beside it on a portrait display.
+    private func groupPlace(size:NSSize,area:NSRect,resting:NSRect,visible:NSRect)->(frame:NSRect,anchor:NSPoint) {
+        if magnifyPortrait {
+            let y=min(visible.maxY-size.height-8,max(visible.minY+8,resting.minY+area.midY-size.height/2))
+            return (NSRect(origin:NSPoint(x:resting.maxX+8,y:y),size:size),NSPoint(x:resting.maxX,y:resting.minY+area.midY))
+        }
+        let x=min(visible.maxX-size.width-8,max(visible.minX+8,resting.minX+area.midX-size.width/2))
+        let y=min(resting.maxY+7,visible.maxY-size.height-8)
+        return (NSRect(origin:NSPoint(x:x,y:y),size:size),NSPoint(x:resting.minX+area.midX,y:resting.maxY))
     }
     private func updateGroup(_ point:CGPoint) {
         guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference) else {
@@ -315,17 +354,20 @@ final class CursorAppSwitcher: NSObject {
         let app=state.apps[idx]
         let pid=app.processIdentifier
         if groupOwner != pid || groupScreen != state.screen.frame {
-            retireGroup()
+            if groupScreen != state.screen.frame { clearGroup() } else { retireGroup() }
             groupOwner=pid
             groupScreen=state.screen.frame
             let token=groupGeneration
             let group=instances[pid] ?? [app]
-            let work=DispatchWorkItem { [weak self] in
+            let capture = CGPreflightScreenCaptureAccess() ? Self.windowImage : nil
+            var work:DispatchWorkItem!
+            work=DispatchWorkItem { [weak self] in
                 var rows:[WindowChoice]=[]
                 for owner in group {
                     let root=AXUIElementCreateApplication(owner.processIdentifier)
                     AXUIElementSetMessagingTimeout(root,0.12)
                     for w in axAttr(root,kAXWindowsAttribute) as? [AXUIElement] ?? [] {
+                        if work.isCancelled { return }
                         AXUIElementSetMessagingTimeout(w,0.12)
                         // Real windows only: palettes, tooltips and other helpers made the list a mess.
                         let subrole=axAttr(w,kAXSubroleAttribute) as? String
@@ -340,27 +382,67 @@ final class CursorAppSwitcher: NSObject {
                         rows.append(WindowChoice(app:owner,element:w,title:title.isEmpty ? owner.localizedName ?? "Window" : title,minimized:minimized,size:size,id:id))
                     }
                 }
+                // Pictures first, then the glass: a card must never show a stand-in icon and swap it a moment later.
                 let results=rows
+                let shots=Shots(), pending=DispatchGroup()
+                if let capture { for row in results where row.id != 0 {
+                    DispatchQueue.global(qos:.userInteractive).async(group:pending) {
+                        if let picture=Self.thumbnail(capture,row.id,row.size) { shots.put(row.id,picture) }
+                    }
+                } }
+                if work.isCancelled { return }
+                _=pending.wait(timeout:.now()+0.15)
+                let pictures=shots.all
                 DispatchQueue.main.async {
-                    guard let self, self.groupGeneration == token else { return }
-                    if results.isEmpty { self.stalePanel?.orderOut(nil); self.stalePanel=nil } else { self.showGroup(results) }
+                    guard let self else { return }
+                    for (id,picture) in pictures { self.thumbnails[id]=NSImage(cgImage:picture,size:.zero) }
+                    guard self.groupGeneration == token else { return }
+                    if results.isEmpty { self.clearGroup(); self.groupOwner=pid } else { self.showGroup(results) }
+                }
+                // A slow window's picture arrives after the glass: it goes into the card that is waiting for it.
+                pending.notify(queue:.main) {
+                    let late=shots.all.filter { pictures[$0.key] == nil }
+                    guard let self, !late.isEmpty else { return }
+                    for (id,picture) in late {
+                        let image=NSImage(cgImage:picture,size:.zero)
+                        self.thumbnails[id]=image
+                        if self.groupGeneration == token, let view=self.groupPictures[id] { SwitcherPreviews.show(image,in:view) }
+                    }
                 }
             }
             listingWork=work
             listing.asyncAfter(deadline:.now()+0.03,execute:work)
         }
-        guard let panel=groupPanel,let area=surface.hitAreas[idx] else { return }
-        let frame=surface.restingFrame
-        let visible=state.screen.visibleFrame
-        let x=min(visible.maxX-panel.frame.width-8,max(visible.minX+8,frame.minX+area.midX-panel.frame.width/2))
-        let y=min(frame.maxY+7,visible.maxY-panel.frame.height-8)
-        let origin = magnifyPortrait ? NSPoint(x:frame.maxX+8,y:min(visible.maxY-panel.frame.height-8,max(visible.minY+8,frame.minY+area.midY-panel.frame.height/2))) : NSPoint(x:x,y:y)
-        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        guard !choices.isEmpty else { return }
         let hit=groupHit(point)
         if hit != groupHighlight {
             groupHighlight=hit
-            for (i,v) in choiceViews.enumerated() { v.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(hit == i ? 0.16:0).cgColor }
+            if let lens=groupLens {
+                if let i=hit {
+                    if lens.alphaValue == 0 { lens.frame=choiceRects[i] }
+                    animate(0.18) { lens.animator().frame=choiceRects[i]; lens.animator().alphaValue=1 }
+                } else {
+                    animate(0.15) { lens.animator().alphaValue=0 }
+                }
+            }
         }
+    }
+    private static func thumbnail(_ capture:WindowImageFn,_ id:CGWindowID,_ size:CGSize)->CGImage? {
+        // Big windows at 1x: the card is no larger, and it is a quarter of the pixels.
+        let option:UInt32 = size.width >= 760 || size.height >= 460 ? 1 | 16 : 1 | 8
+        guard let image=capture(.null,8,id,option)?.takeRetainedValue(), image.width>2, image.height>2 else { return nil }
+        let scale=min(1,760/CGFloat(image.width),460/CGFloat(image.height))
+        let w=max(1,Int(CGFloat(image.width)*scale)), h=max(1,Int(CGFloat(image.height)*scale))
+        guard let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
+        return ctx.makeImage()
+    }
+    private final class Shots:@unchecked Sendable {
+        private let lock=NSLock()
+        private var images:[CGWindowID:CGImage]=[:]
+        func put(_ id:CGWindowID,_ image:CGImage) { lock.withLock { images[id]=image } }
+        var all:[CGWindowID:CGImage] { lock.withLock { images } }
     }
     private func showGroup(_ rows:[WindowChoice]) {
         guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference),
@@ -370,7 +452,6 @@ final class CursorAppSwitcher: NSObject {
         guard fadingPanel == nil, state.apps[state.selection.index].processIdentifier == groupOwner,
               surface.hitAreas[state.selection.index] != nil else { groupOwner=nil; return }
         let visible=state.screen.visibleFrame
-        let previews = CGPreflightScreenCaptureAccess() && Self.windowImage != nil
         let resting=surface.restingFrame
         let maxWidth=max(200, magnifyPortrait ? visible.maxX-resting.maxX-20 : visible.width-24)
         let maxHeight=max(120, magnifyPortrait ? visible.height-24 : visible.maxY-resting.maxY-16)
@@ -379,62 +460,79 @@ final class CursorAppSwitcher: NSObject {
             SwitcherPreviews.layout(aspects: rows.map { $0.size.height > 0 ? $0.size.width/$0.size.height : 1.5 },maxWidth:maxWidth,maxHeight:maxHeight)
         }
         var layout=fit()
+        let capture=CGPreflightScreenCaptureAccess() && Self.windowImage != nil
         while layout.size.height > maxHeight, rows.count > 1 { rows.removeLast(); layout=fit() }
         let size=layout.size
-        let panel=NSPanel(contentRect:NSRect(origin:.zero,size:size),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        panel.isOpaque=false
-        panel.backgroundColor = .clear
-        panel.ignoresMouseEvents=true
-        panel.level=surface.panel.level
-        panel.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
-        panel.hasShadow=true
-        let glass=NSGlassEffectView(frame:NSRect(origin:.zero,size:size))
-        glass.cornerRadius=22
-        glass.style = .regular
-        let host=NSView(frame:glass.bounds)
-        glass.contentView=host
-        panel.contentView=glass
+        guard let area=surface.hitAreas[state.selection.index] else { return }
+        let place=groupPlace(size:size,area:area,resting:resting,visible:visible)
+        let fresh=groupPanel == nil
+        let panel:NSPanel
+        if let existing=groupPanel { panel=existing } else {
+            panel=NSPanel(contentRect:Self.seed(of:place.frame,toward:place.anchor,scale:0.86),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+            panel.isOpaque=false
+            panel.backgroundColor = .clear
+            panel.ignoresMouseEvents=true
+            panel.level=surface.panel.level
+            panel.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
+            panel.hasShadow=true
+            let glass=NSGlassEffectView(frame:NSRect(origin:.zero,size:panel.frame.size))
+            glass.cornerRadius=26
+            glass.style = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? .regular : .clear
+            let host=NSView(frame:glass.bounds)
+            host.wantsLayer=true
+            host.layer?.masksToBounds=true
+            host.layer?.cornerRadius=26
+            glass.contentView=host
+            panel.contentView=glass
+            panel.alphaValue=0
+            groupPanel=panel
+        }
+        guard let host=(panel.contentView as? NSGlassEffectView)?.contentView else { return }
+        // New cards sit at the bottom middle of the sheet (the edge nearest the tile) while it reshapes around them.
+        let start=panel.frame.size
+        let content=NSView(frame:NSRect(x:(start.width-size.width)/2,y:0,width:size.width,height:size.height))
+        content.autoresizingMask=[.minXMargin,.maxXMargin,.maxYMargin]
+        content.wantsLayer=true
+        content.alphaValue=0
+        let lens=NSView(frame:.zero)
+        lens.wantsLayer=true
+        lens.layer?.cornerRadius=16
+        lens.layer?.backgroundColor=NSColor.white.withAlphaComponent(0.16).cgColor
+        lens.layer?.borderColor=NSColor.white.withAlphaComponent(0.35).cgColor
+        lens.layer?.borderWidth=1
+        lens.alphaValue=0
+        content.addSubview(lens)
         choices=rows
+        choiceViews=[]
+        choiceRects=[]
+        groupPictures=[:]
         if thumbnails.count > 60 { let shown=Set(rows.map(\.id)); thumbnails=thumbnails.filter { shown.contains($0.key) } }
         for (i,item) in rows.enumerated() {
             let frame=layout.cards[i]
-            let id=previews ? item.id : 0
-            // Big windows at 1x: the card is no larger, and it is a quarter of the pixels.
-            let option:UInt32 = item.size.width >= 760 || item.size.height >= 460 ? 1 | 16 : 1 | 8
-            let (card,thumb)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[id],icon:item.app.icon,minimized:item.minimized)
-            host.addSubview(card)
+            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
+            groupPictures[item.id]=picture
+            content.addSubview(card)
             choiceViews.append(card)
             choiceRects.append(frame)
-            guard id != 0 else { continue }
-            // Every window captures at once; what was seen before is already on screen from the cache.
-            let windowID=id, token=groupGeneration
-            DispatchQueue.global(qos:.userInteractive).async { [weak self,weak thumb] in
-                guard let image=Self.windowImage?(.null,8,windowID,option)?.takeRetainedValue(),
-                      image.width>2, image.height>2 else {return}
-                let scale=min(1,760/CGFloat(image.width),460/CGFloat(image.height))
-                let w=max(1,Int(CGFloat(image.width)*scale)), h=max(1,Int(CGFloat(image.height)*scale))
-                guard let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else{return}
-                ctx.interpolationQuality = .medium
-                ctx.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
-                guard let small=ctx.makeImage() else{return}
-                DispatchQueue.main.async {
-                    let picture=NSImage(cgImage:small,size:.zero)
-                    self?.thumbnails[windowID]=picture
-                    guard self?.groupGeneration==token, let thumb, let card=thumb.superview else{return}
-                    thumb.frame=NSRect(x:SwitcherPreviews.inset,y:SwitcherPreviews.inset,width:card.frame.width-2*SwitcherPreviews.inset,height:card.frame.height-2*SwitcherPreviews.inset-SwitcherPreviews.titleRoom)
-                    thumb.image=picture
-                }
-            }
         }
-        mtlog("app switcher: \(rows.count) window previews\(previews ? "" : ", no Screen Recording permission")")
-        groupPanel=panel
-        updateGroup(state.pointer)
-        guard groupPanel === panel else { return }
-        panel.alphaValue=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || stalePanel != nil ? 1:0
+        let old=groupContent
+        let same=groupShown == groupOwner && !fresh
+        groupShown=groupOwner
+        if same { content.alphaValue=1; old?.removeFromSuperview() }
+        host.addSubview(content)
+        groupContent=content
+        groupLens=lens
+        groupFrame=place.frame
+        groupAnchor=place.anchor
+        groupHighlight=nil
         panel.orderFrontRegardless()
-        stalePanel?.orderOut(nil)
-        stalePanel=nil
-        NSAnimationContext.runAnimationGroup { ctx in ctx.duration=0.08;panel.animator().alphaValue=1 }
+        animate(fresh ? 0.25 : 0.22) {
+            panel.animator().setFrame(place.frame,display:true)
+            panel.animator().alphaValue=1
+            content.animator().alphaValue=1
+        }
+        animate(0.1,{ old?.animator().alphaValue=0 },done:{ DispatchQueue.main.async { old?.removeFromSuperview() } })
+        updateGroup(state.pointer)
     }
     private func windowAction(_ i:Int,quit:Bool) {
         let choice=choices[i]
@@ -493,6 +591,7 @@ final class CursorAppSwitcher: NSObject {
             guard session != nil else { return false }
             if !engaged { dismiss(); return false }   // no panel was ever shown: the click is just a click
             if let i=groupHit(event.location) { swallowedClick=true; chooseWindow(i); return true }
+            if overLoadingSheet(event.location) { swallowedClick=true; return true }
             guard let index = tile(at: event.location) else { dismiss(); return false }
             session?.selection.index = index
             swallowedClick = true
@@ -510,6 +609,7 @@ final class CursorAppSwitcher: NSObject {
                 swallowedKeys.insert(key)
                 return true
             }
+            if (key == kVK_ANSI_W || key == kVK_ANSI_Q), overLoadingSheet(event.location) { swallowedKeys.insert(key); return true }
             switch key {
             case kVK_Tab: session?.selection.advance(flags.contains(.maskShift) ? -1 : 1)
             case kVK_LeftArrow, kVK_UpArrow, kVK_ANSI_Grave: session?.selection.advance(-1)
