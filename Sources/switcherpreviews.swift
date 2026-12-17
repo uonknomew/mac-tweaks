@@ -4,27 +4,23 @@ import AppKit
 enum SwitcherPreviews {
     static let pad: CGFloat = 12, gap: CGFloat = 8, inset: CGFloat = 8, titleRoom: CGFloat = 28
 
-    /// Card frames (bottom-left origin) for windows of the given width/height ratios, as large as fits.
+    static let thumbHeight: CGFloat = 300
+
+    /// Card frames (bottom-left origin) for windows of the given width/height ratios: always one row, and the sheet
+    /// is always the same height; too many windows make the cards smaller, never the sheet taller or shorter.
     static func layout(aspects: [CGFloat], maxWidth: CGFloat, maxHeight: CGFloat) -> (size: NSSize, cards: [NSRect]) {
-        var thumb: CGFloat = 360
+        let full = min(thumbHeight, max(70, maxHeight - 2 * pad - titleRoom - 2 * inset))
+        var thumb = full
         while true {
-            let widths = aspects.map { min(maxWidth - 2 * pad, min(600, max(220, thumb * $0)) + 2 * inset) }
-            var rows: [[Int]] = [[]], used: CGFloat = 0
-            for (i, w) in widths.enumerated() {
-                if !rows[rows.count - 1].isEmpty, used + gap + w > maxWidth - 2 * pad { rows.append([]); used = 0 }
-                used += (rows[rows.count - 1].isEmpty ? 0 : gap) + w
-                rows[rows.count - 1].append(i)
-            }
+            let widths = aspects.map { max(min(220, thumb * 1.2), min(600, thumb * $0)) + 2 * inset }
+            let width = widths.reduce(0, +) + CGFloat(max(0, aspects.count - 1)) * gap + 2 * pad
+            if width > maxWidth, thumb > 110 { thumb -= 10; continue }
+            let height = 2 * pad + full + titleRoom + 2 * inset
             let cardHeight = thumb + titleRoom + 2 * inset
-            let height = 2 * pad + CGFloat(rows.count) * cardHeight + CGFloat(rows.count - 1) * gap
-            if height > maxHeight, thumb > 70 { thumb -= 10; continue }
-            let rowWidths = rows.map { row in row.reduce(CGFloat(0)) { $0 + widths[$1] } + CGFloat(max(0, row.count - 1)) * gap }
-            let width = (rowWidths.max() ?? 0) + 2 * pad
-            var cards = [NSRect](repeating: .zero, count: aspects.count)
-            for (r, row) in rows.enumerated() {
-                var x = (width - rowWidths[r]) / 2
-                let y = height - pad - CGFloat(r + 1) * cardHeight - CGFloat(r) * gap
-                for i in row { cards[i] = NSRect(x: x, y: y, width: widths[i], height: cardHeight).integral; x += widths[i] + gap }
+            var x = pad
+            let cards = widths.map { w -> NSRect in
+                defer { x += w + gap }
+                return NSRect(x: x, y: (height - cardHeight) / 2, width: w, height: cardHeight).integral
             }
             return (NSSize(width: ceil(width), height: ceil(height)), cards)
         }

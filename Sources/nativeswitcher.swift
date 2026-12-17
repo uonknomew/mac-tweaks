@@ -290,8 +290,13 @@ final class CursorAppSwitcher: NSObject {
     private var groupLens:NSView?
     private var groupPictures:[CGWindowID:NSImageView]=[:]
     private var groupShown:pid_t?
+    private var rowCache:[pid_t:[WindowChoice]]=[:]     // listed as the switcher opens, so the sheet is instant
+    private var sheetKey:[String]=[]                    // what the sheet shows now
+    private var sheetHidden=false
+    private var prefetchGeneration=UUID()
+    private static func key(_ rows:[WindowChoice])->[String] { rows.map { "\($0.app.processIdentifier) \($0.id) \($0.minimized) \($0.title)" } }
     /// The pointer is on the glass while the next app's cards are still on their way: such a click must do nothing.
-    private func overLoadingSheet(_ point:CGPoint)->Bool { choices.isEmpty && groupPanel?.frame.contains(cocoa(point)) == true }
+    private func overLoadingSheet(_ point:CGPoint)->Bool { choices.isEmpty && !sheetHidden && groupPanel?.frame.contains(cocoa(point)) == true }
     private static let groupEase=CAMediaTimingFunction(controlPoints:0.16,0,0,1)
     private var reduceMotion:Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     private func animate(_ duration:TimeInterval,_ changes:()->Void,done:(@Sendable ()->Void)?=nil) {
@@ -310,6 +315,8 @@ final class CursorAppSwitcher: NSObject {
         groupLens=nil
         groupShown=nil
         groupPictures=[:]
+        sheetKey=[]
+        sheetHidden=false
         let small=Self.seed(of:panel.frame,toward:groupAnchor,scale:0.9)
         animate(0.15,{ panel.animator().setFrame(small,display:true); panel.animator().alphaValue=0 },done:{ DispatchQueue.main.async { panel.orderOut(nil) } })
     }
@@ -334,15 +341,47 @@ final class CursorAppSwitcher: NSObject {
         let p=cocoa(point)
         return choiceRects.firstIndex { $0.offsetBy(dx:panel.frame.minX+content.frame.minX,dy:panel.frame.minY+content.frame.minY).contains(p) }
     }
-    /// The sheet's resting place for a tile: above it, or beside it on a portrait display.
-    private func groupPlace(size:NSSize,area:NSRect,resting:NSRect,visible:NSRect)->(frame:NSRect,anchor:NSPoint) {
+    /// The sheet's one place: centred over the switcher (beside it on a portrait display), whatever is selected.
+    private func groupPlace(size:NSSize,resting:NSRect,visible:NSRect)->(frame:NSRect,anchor:NSPoint) {
         if magnifyPortrait {
-            let y=min(visible.maxY-size.height-8,max(visible.minY+8,resting.minY+area.midY-size.height/2))
-            return (NSRect(origin:NSPoint(x:resting.maxX+8,y:y),size:size),NSPoint(x:resting.maxX,y:resting.minY+area.midY))
+            let y=min(visible.maxY-size.height-8,max(visible.minY+8,resting.midY-size.height/2))
+            return (NSRect(origin:NSPoint(x:resting.maxX+8,y:y),size:size),NSPoint(x:resting.maxX,y:resting.midY))
         }
-        let x=min(visible.maxX-size.width-8,max(visible.minX+8,resting.minX+area.midX-size.width/2))
+        let x=min(visible.maxX-size.width-8,max(visible.minX+8,resting.midX-size.width/2))
         let y=min(resting.maxY+7,visible.maxY-size.height-8)
-        return (NSRect(origin:NSPoint(x:x,y:y),size:size),NSPoint(x:resting.minX+area.midX,y:resting.maxY))
+        return (NSRect(origin:NSPoint(x:x,y:y),size:size),NSPoint(x:resting.midX,y:resting.maxY))
+    }
+    private func hideSheet() {
+        choices=[]
+        choiceRects=[]
+        choiceViews=[]
+        sheetKey=[]
+        sheetHidden=true
+        guard let panel=groupPanel else { return }
+        animate(0.12) { panel.animator().alphaValue=0 }
+    }
+    private static func windowRows(_ group:[NSRunningApplication],cancelled:()->Bool={ false })->[WindowChoice] {
+        var rows:[WindowChoice]=[]
+        for owner in group {
+            let root=AXUIElementCreateApplication(owner.processIdentifier)
+            AXUIElementSetMessagingTimeout(root,0.4)
+            for w in axAttr(root,kAXWindowsAttribute) as? [AXUIElement] ?? [] {
+                if cancelled() { return rows }
+                AXUIElementSetMessagingTimeout(w,0.12)
+                // Real windows only: palettes, tooltips and other helpers made the list a mess.
+                let subrole=axAttr(w,kAXSubroleAttribute) as? String
+                let minimized=axAttr(w,kAXMinimizedAttribute) as? Bool ?? false
+                guard minimized || subrole == "AXStandardWindow" || subrole == "AXDialog" else { continue }
+                var size=CGSize.zero
+                if let value=axAttr(w,kAXSizeAttribute), CFGetTypeID(value)==AXValueGetTypeID() { AXValueGetValue(value as! AXValue,.cgSize,&size) }
+                guard minimized || (size.width >= 120 && size.height >= 80) else { continue }
+                let title=axAttr(w,kAXTitleAttribute) as? String ?? ""
+                var id:CGWindowID=0
+                _=_AXUIElementGetWindow(w,&id)
+                rows.append(WindowChoice(app:owner,element:w,title:title.isEmpty ? owner.localizedName ?? "Window" : title,minimized:minimized,size:size,id:id))
+            }
+        }
+        return rows
     }
     private func updateGroup(_ point:CGPoint) {
         guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference) else {
@@ -362,43 +401,10 @@ final class CursorAppSwitcher: NSObject {
             let capture = CGPreflightScreenCaptureAccess() ? Self.windowImage : nil
             let known=Set(thumbnails.keys)
             var work:DispatchWorkItem!
+            if let cached=rowCache[pid], cached.count < 2 || cached.allSatisfy({ thumbnails[$0.id] != nil }) { showGroup(cached) }
             work=DispatchWorkItem { [weak self] in
-                var rows:[WindowChoice]=[]
-                for owner in group {
-                    let root=AXUIElementCreateApplication(owner.processIdentifier)
-                    AXUIElementSetMessagingTimeout(root,0.4)
-                    for w in axAttr(root,kAXWindowsAttribute) as? [AXUIElement] ?? [] {
-                        if work.isCancelled { return }
-                        AXUIElementSetMessagingTimeout(w,0.12)
-                        // Real windows only: palettes, tooltips and other helpers made the list a mess.
-                        let subrole=axAttr(w,kAXSubroleAttribute) as? String
-                        let minimized=axAttr(w,kAXMinimizedAttribute) as? Bool ?? false
-                        guard minimized || subrole == "AXStandardWindow" || subrole == "AXDialog" else { continue }
-                        var size=CGSize.zero
-                        if let value=axAttr(w,kAXSizeAttribute), CFGetTypeID(value)==AXValueGetTypeID() { AXValueGetValue(value as! AXValue,.cgSize,&size) }
-                        guard minimized || (size.width >= 120 && size.height >= 80) else { continue }
-                        let title=axAttr(w,kAXTitleAttribute) as? String ?? ""
-                        var id:CGWindowID=0
-                        _=_AXUIElementGetWindow(w,&id)
-                        rows.append(WindowChoice(app:owner,element:w,title:title.isEmpty ? owner.localizedName ?? "Window" : title,minimized:minimized,size:size,id:id))
-                    }
-                }
-                // Pictures first, then the glass: a card must never show a stand-in icon and swap it a moment later.
-                if rows.isEmpty {
-                    let onScreen=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
-                    for info in onScreen {
-                        guard (info[kCGWindowLayer as String] as? Int) == 0, let pid=info[kCGWindowOwnerPID as String] as? pid_t,
-                              let owner=group.first(where: { $0.processIdentifier == pid }),
-                              let id=info[kCGWindowNumber as String] as? CGWindowID, let dictionary=info[kCGWindowBounds as String] as? NSDictionary,
-                              let bounds=CGRect(dictionaryRepresentation:dictionary), bounds.width >= 120, bounds.height >= 80,
-                              ((info[kCGWindowAlpha as String] as? CGFloat) ?? 1) > 0.1 else { continue }
-                        rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(pid),title:owner.localizedName ?? "Window",minimized:false,size:bounds.size,id:id))
-                    }
-                }
-                let none=rows.isEmpty
-                if none, let owner=group.first {
-                    rows.append(WindowChoice(app:owner,element:AXUIElementCreateApplication(owner.processIdentifier),title:"No open windows",minimized:false,size:CGSize(width:4,height:3),id:0))
-                }
+                let rows=Self.windowRows(group) { work.isCancelled }
+                if work.isCancelled { return }
                 let results=rows
                 let shots=Shots(), pending=DispatchGroup()
                 if let capture { for row in results where row.id != 0 {
@@ -413,7 +419,12 @@ final class CursorAppSwitcher: NSObject {
                     guard let self else { return }
                     for (id,picture) in pictures { self.thumbnails[id]=NSImage(cgImage:picture,size:.zero) }
                     guard self.groupGeneration == token else { return }
-                    self.showGroup(results)
+                    self.rowCache[pid]=results
+                    if !self.choices.isEmpty, Self.key(results) == self.sheetKey, !self.sheetHidden {
+                        for (id,_) in pictures { if let view=self.groupPictures[id], let image=self.thumbnails[id] { SwitcherPreviews.show(image,in:view) } }
+                    } else {
+                        self.showGroup(results)
+                    }
                 }
                 // A slow window's picture arrives after the glass: it goes into the card that is waiting for it.
                 pending.notify(queue:.main) {
@@ -427,7 +438,7 @@ final class CursorAppSwitcher: NSObject {
                 }
             }
             listingWork=work
-            listing.asyncAfter(deadline:.now()+0.03,execute:work)
+            listing.async(execute:work)
         }
         guard !choices.isEmpty else { return }
         let hit=groupHit(point)
@@ -466,22 +477,23 @@ final class CursorAppSwitcher: NSObject {
         // The selection may have moved while the windows were being listed. Never put up a list that has
         // no tile to sit on: it would stay where nothing moves or closes it. The next tick asks again.
         guard fadingPanel == nil, state.apps[state.selection.index].processIdentifier == groupOwner,
+              surface.screen == state.screen.frame,     // not yet redrawn on the display the pointer moved to
               surface.hitAreas[state.selection.index] != nil else { groupOwner=nil; return }
+        // One window (or none) is nothing to choose between: no sheet.
+        guard rows.count > 1 else { hideSheet(); return }
         let visible=state.screen.visibleFrame
         let resting=surface.restingFrame
         let maxWidth=max(200, magnifyPortrait ? visible.maxX-resting.maxX-20 : visible.width-24)
-        var maxHeight=max(120, magnifyPortrait ? visible.height-24 : visible.maxY-resting.maxY-16)
-        if rows.first?.id == 0, rows.count == 1 { maxHeight=min(maxHeight,200) }
+        let maxHeight=max(120, magnifyPortrait ? visible.height-24 : visible.maxY-resting.maxY-16)
         var rows=rows
         func fit()->(size:NSSize,cards:[NSRect]) {
             SwitcherPreviews.layout(aspects: rows.map { $0.size.height > 0 ? $0.size.width/$0.size.height : 1.5 },maxWidth:maxWidth,maxHeight:maxHeight)
         }
         var layout=fit()
         let capture=CGPreflightScreenCaptureAccess() && Self.windowImage != nil
-        while layout.size.height > maxHeight, rows.count > 1 { rows.removeLast(); layout=fit() }
+        while layout.size.width > maxWidth, rows.count > 2 { rows.removeLast(); layout=fit() }
         let size=layout.size
-        guard let area=surface.hitAreas[state.selection.index] else { return }
-        let place=groupPlace(size:size,area:area,resting:resting,visible:visible)
+        let place=groupPlace(size:size,resting:resting,visible:visible)
         let fresh=groupPanel == nil
         let panel:NSPanel
         if let existing=groupPanel { panel=existing } else {
@@ -494,7 +506,10 @@ final class CursorAppSwitcher: NSObject {
             panel.hasShadow=true
             let glass=NSGlassEffectView(frame:NSRect(origin:.zero,size:panel.frame.size))
             glass.cornerRadius=26
-            glass.style = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? .regular : .clear
+            // frosted and darkened: with clear glass the text behind ran through the pictures
+            glass.style = .regular
+            glass.tintColor = NSColor.black.withAlphaComponent(0.35)
+            panel.appearance = NSAppearance(named:.darkAqua)
             let host=NSView(frame:glass.bounds)
             host.wantsLayer=true
             host.layer?.masksToBounds=true
@@ -505,6 +520,9 @@ final class CursorAppSwitcher: NSObject {
             groupPanel=panel
         }
         guard let host=(panel.contentView as? NSGlassEffectView)?.contentView else { return }
+        if sheetHidden && !fresh { panel.setFrame(place.frame,display:false) }
+        sheetHidden=false
+        sheetKey=Self.key(rows)
         // New cards sit at the bottom middle of the sheet (the edge nearest the tile) while it reshapes around them.
         let start=panel.frame.size
         let content=NSView(frame:NSRect(x:(start.width-size.width)/2,y:0,width:size.width,height:size.height))
@@ -525,25 +543,26 @@ final class CursorAppSwitcher: NSObject {
         if thumbnails.count > 80 { let shown=Set(rows.map(\.id)); thumbnails=thumbnails.filter { shown.contains($0.key) } }
         for (i,item) in rows.enumerated() {
             let frame=layout.cards[i]
-            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.id == 0 || item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
+            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
             groupPictures[item.id]=picture
             content.addSubview(card)
             choiceViews.append(card)
             choiceRects.append(frame)
         }
         groupContent?.removeFromSuperview()
-        content.alphaValue=fresh ? 1 : 0
+        content.alphaValue=fresh || groupShown == groupOwner ? 1 : 0
         // stays centred while the sheet reshapes around it
         content.setFrameOrigin(NSPoint(x:(host.bounds.width-content.frame.width)/2,y:0))
         content.autoresizingMask=[.minXMargin,.maxXMargin]
         host.addSubview(content)
         groupContent=content
+        groupShown=groupOwner
         groupLens=lens
         groupFrame=place.frame
         groupAnchor=place.anchor
         groupHighlight=nil
         panel.orderFrontRegardless()
-        animate(fresh ? 0.22 : 0.18) {
+        animate(fresh ? 0.2 : 0.14) {
             panel.animator().setFrame(place.frame,display:true)
             panel.animator().alphaValue=1
             content.animator().alphaValue=1
@@ -698,7 +717,17 @@ final class CursorAppSwitcher: NSObject {
     private func prefetchPictures() {
         guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference), CGPreflightScreenCaptureAccess(),
               let capture=Self.windowImage, let state=session else { return }
-        let pids=Set(state.apps.flatMap { instances[$0.processIdentifier] ?? [$0] }.map(\.processIdentifier))
+        let groups=state.apps.map { ($0.processIdentifier, instances[$0.processIdentifier] ?? [$0]) }
+        let pids=Set(groups.flatMap { $0.1 }.map(\.processIdentifier))
+        rowCache=[:]
+        prefetchGeneration=UUID()
+        let token=prefetchGeneration        // a late answer from an earlier switcher session is dropped
+        for (pid,group) in groups {
+            DispatchQueue.global(qos:.userInitiated).async { [weak self] in
+                let rows=Self.windowRows(group)
+                DispatchQueue.main.async { if self?.prefetchGeneration == token, self?.rowCache[pid] == nil { self?.rowCache[pid]=rows } }
+            }
+        }
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let all=CGWindowListCopyWindowInfo([.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
             let wanted:[(CGWindowID,CGSize)]=all.compactMap { info in
