@@ -759,6 +759,23 @@ final class CursorAppSwitcher: NSObject {
     @objc private func linkTick(_ link: CADisplayLink) {
         if let point = CGEvent(source: nil)?.location { followCursor(to: point); updateGroup(point) }
         tickMagnify()
+        keepArrow()
+    }
+
+    /// While the switcher is up the pointer is a plain arrow, not whatever the app underneath left behind (a hand over a link).
+    private static let allowBackgroundCursor: Void = {
+        typealias Main = @convention(c) () -> Int32
+        typealias SetProperty = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        guard let h = dlopen(nil, RTLD_NOW), let m = dlsym(h, "CGSMainConnectionID"), let f = dlsym(h, "CGSSetConnectionProperty") else { return }
+        let cid = unsafeBitCast(m, to: Main.self)()
+        _ = unsafeBitCast(f, to: SetProperty.self)(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }()
+    private var loggedCursor = false
+    private func keepArrow() {
+        guard engaged, fadingPanel == nil else { loggedCursor = false; return }
+        _ = Self.allowBackgroundCursor
+        if !loggedCursor { loggedCursor = true; if NSCursor.currentSystem != NSCursor.arrow { mtlog("app switcher: pointer was not an arrow, forced") } }
+        NSCursor.arrow.set()
     }
 
     /// Dock-style magnification: continuous falloff around the cursor (or the keyboard selection), smoothed per frame.
