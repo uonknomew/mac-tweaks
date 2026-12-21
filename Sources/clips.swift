@@ -23,6 +23,7 @@ final class Clips {
             history = History()
             shelf = Shelf(history: history!)
         }
+        history?.watchCopies(true)
         // no App Nap: a napping process answers the hot key late
         if activity == nil { activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "Clips opens on a hot key") }
         hotKeyOK = hotKey.register(id: 50, keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | optionKey)) { [weak self] in self?.shelf?.toggle() }
@@ -30,6 +31,7 @@ final class Clips {
     }
 
     func stop() {
+        history?.watchCopies(false)
         hotKey.unregister(id: 50)
         shelf?.close(animated: false)
         if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }

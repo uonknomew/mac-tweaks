@@ -21,7 +21,22 @@ final class History {
     let dir = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Clips")
     var items: [Clip] = []
     var onChange: (() -> Void)?
-    private var lastCount = NSPasteboard.general.changeCount
+    private let reader = DispatchQueue(label: "com.uonknomew.mactweaks.clip-reader",qos:.utility)
+    private var lastCount: Int?  // accessed only on reader
+    private var polling = false
+    private var epoch = UUID()
+    private var watch: Timer?
+
+    func watchCopies(_ on: Bool) {
+        epoch = UUID()
+        watch?.invalidate()
+        watch = nil
+        guard on, !History.readOnly else { return }
+        reader.async { self.lastCount = NSPasteboard.general.changeCount }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
+        timer.tolerance = 0.05
+        watch = timer
+    }
     let limit = 500
     /// how long unpinned clips are kept, in days (0 = forever)
     var keepDays: Int {
@@ -34,7 +49,6 @@ final class History {
         if let d = try? Data(contentsOf: dir.appendingPathComponent("history.json")),
            let list = try? JSONDecoder().decode([Clip].self, from: d) { items = list }
         if History.readOnly { return }
-        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.prune() }
         prune()
     }
@@ -123,23 +137,45 @@ final class History {
     }
 
     private func poll() {
-        let pb = NSPasteboard.general
-        guard pb.changeCount != lastCount else { return }
-        lastCount = pb.changeCount
-        guard Clips.shared.enabled else { return }                                       // switched off: record nothing
-        let types = pb.types ?? []
-        if types.contains(History.ownType) { return }                                   // our own paste
-        if History.isPrivate(types) { return }                                           // password managers and the like
-        let src = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            add(Clip(kind: .files, paths: durable(urls).map(\.path), sourceApp: src))
-        } else if let s = pb.string(forType: .string), !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            add(Clip(kind: .text, text: s, sourceApp: src))
-        } else if let img = NSImage(pasteboard: pb), let png = img.pngData() {
-            let name = UUID().uuidString + ".png"
-            try? png.write(to: dir.appendingPathComponent("images").appendingPathComponent(name))
-            add(Clip(kind: .image, imageFile: name, sourceApp: src))
+        guard !polling, Clips.shared.enabled else { return }
+        polling = true
+        let token = epoch
+        let source = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        reader.async {
+            let item = autoreleasepool { self.readCopy(source) }
+            DispatchQueue.main.async {
+                self.polling = false
+                guard let item else { return }
+                guard token == self.epoch, Clips.shared.enabled else { self.discard(item); return }
+                self.add(item)
+            }
         }
+    }
+
+    // Universal Clipboard can block a types or data request for seconds. Keep
+    // all reads on one worker and never enqueue a backlog while it is blocked.
+    private func readCopy(_ source: String?) -> Clip? {
+        let pb = NSPasteboard.general
+        let count = pb.changeCount
+        guard let last = lastCount, count != last else { return nil }
+        guard let types = pb.types, pb.changeCount == count else { return nil }
+        lastCount = count
+        guard !types.contains(History.ownType), !History.isPrivate(types) else { return nil }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly:true]) as? [URL], !urls.isEmpty {
+            guard pb.changeCount == count else { return nil }
+            return Clip(kind:.files,paths:durable(urls).map(\.path),sourceApp:source)
+        }
+        if let text = pb.string(forType:.string), !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            guard pb.changeCount == count else { return nil }
+            return Clip(kind:.text,text:text,sourceApp:source)
+        }
+        if let png = NSImage(pasteboard:pb)?.pngData(), pb.changeCount == count {
+            let name = UUID().uuidString + ".png"
+            do { try png.write(to: dir.appendingPathComponent("images").appendingPathComponent(name)) }
+            catch { return nil }
+            return Clip(kind:.image,imageFile:name,sourceApp:source)
+        }
+        return nil
     }
 
     /// New copies go to the front; copying something already in the history moves it there instead of duplicating.
@@ -170,6 +206,7 @@ final class History {
     }
 
     func clear() {
+        epoch = UUID()
         items.filter { $0.pinned != true }.forEach { discard($0) }
         items.removeAll { $0.pinned != true }; save(); onChange?()
     }
@@ -181,7 +218,7 @@ final class History {
         fill(item, c)
         item.setString("1", forType: History.ownType)
         pb.writeObjects([item])
-        if pb == .general { lastCount = pb.changeCount }
+        // The worker ignores ownType without reading our payload.
     }
 
     func fill(_ item: NSPasteboardItem, _ c: Clip) {

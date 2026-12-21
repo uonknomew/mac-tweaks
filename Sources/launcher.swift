@@ -1511,6 +1511,15 @@ final class GlassLauncher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         set {
             UserDefaults.standard.set(newValue, forKey: "glassLauncher")
             if newValue { registerHotKey() } else { hotKey.unregister(id: 1); hotKey.unregisterAll(from: 100) }
+            registerEmojiHotKey()
+        }
+    }
+
+    var emojiShortcutEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "glassLauncherEmojiShortcut") as? Bool ?? enabled }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "glassLauncherEmojiShortcut")
+            registerEmojiHotKey()
         }
     }
 
@@ -1620,22 +1629,30 @@ final class GlassLauncher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         reindex()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.panel?.orderOut(nil) }
         if enabled { registerHotKey() }
+        registerEmojiHotKey()
         // A shared Carbon hot key goes to whoever registered it last. If Raycast (or another launcher) starts later and
         // still holds the same key, register again a moment after it so the key keeps opening this launcher.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self, self.enabled,
+            guard let self, self.enabled || self.emojiShortcutEnabled,
                   let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier,
                   id.hasPrefix("com.raycast") || id == "com.apple.Spotlight" || id.hasPrefix("com.runningwithcrayons.Alfred") else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if self.enabled { self.registerHotKey() } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if self.enabled { self.registerHotKey() }
+                if self.emojiShortcutEnabled { self.registerEmojiHotKey() }
+            }
         }
     }
 
     func registerHotKey() {
         hotKeyOK = hotKey.register(id: 1, keyCode: hotKeyCode, modifiers: hotKeyMods) { [weak self] in self?.toggle() }
         mtlog("launcher: hot key \(hotKeyLabel) registered=\(hotKeyOK)")
+        registerItemHotKeys()
+    }
+
+    private func registerEmojiHotKey() {
+        guard emojiShortcutEnabled else { hotKey.unregister(id: 2); return }
         let emojiOK = hotKey.register(id: 2, keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(cmdKey | optionKey)) { [weak self] in self?.toggleEmoji() }
         mtlog("launcher: hot key ⌥⌘E (Emoji & Symbols) registered=\(emojiOK)")
-        registerItemHotKeys()
     }
 
     /// Per-item hotkeys open their app / run their command directly, without showing the launcher.
@@ -2803,7 +2820,7 @@ final class GlassLauncher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             if mods == .command, let sel = edit[code] { if let editor { _ = editor.tryToPerform(sel, with: self.field) }; return true }
             if mods == [.command, .control], code == kVK_Space { NSApp.orderFrontCharacterPalette(self.field); return true }   // Emoji & Symbols
             if mods == .command, code == kVK_ANSI_W { self.dismiss(cancel: true); return true }
-            if mods == [.command, .option], code == kVK_ANSI_E { self.toggleEmoji(); return true }
+            if emojiShortcutEnabled, mods == [.command, .option], code == kVK_ANSI_E { self.toggleEmoji(); return true }
             if self.inputMode != nil { return false }
 
             if mods == .command, code == kVK_ANSI_K { self.toggleActions(); return true }

@@ -125,12 +125,54 @@ final class CursorAppSwitcher: NSObject {
         get { UserDefaults.standard.object(forKey: Self.preference) as? Bool ?? false }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.preference)
-            if newValue { nativeSelection.reset() } else { dismiss() }
+            sessionEnded()
         }
     }
 
     private var focusRequest = UUID()
     private var tap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+    private var health: Timer?
+    private var missingCommandSince: CFTimeInterval?
+    private var started = false
+    private var suspended = false
+    private var nextRetry: CFTimeInterval = 0
+
+    @objc private func pauseInput() {
+        suspended = true
+        sessionEnded()
+    }
+
+    @objc private func resumeInput() {
+        suspended = false
+        sessionEnded()
+        nextRetry = 0
+        checkInput()
+    }
+
+    private func checkInput() {
+        guard !suspended else { return }
+        if let tap, CFMachPortIsValid(tap), let tapSource, CFRunLoopSourceIsValid(tapSource) {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                sessionEnded()
+                CGEvent.tapEnable(tap: tap, enable: true)
+                if CGEvent.tapIsEnabled(tap: tap) { mtlog("app switcher: input restored"); return }
+            } else { return }
+        }
+        sessionEnded()
+        if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        tap = nil
+        tapSource = nil
+        guard CACurrentMediaTime() >= nextRetry, AXIsProcessTrusted() else { return }
+        nextRetry = CACurrentMediaTime() + 5
+        installInput()
+    }
+
+    var inputReady: Bool {
+        guard let tap, CFMachPortIsValid(tap) else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
     private var recent: [pid_t] = []
     private var session: Session?
     private var timer: Timer?
@@ -159,7 +201,7 @@ final class CursorAppSwitcher: NSObject {
     private var openOrigin = CGPoint.zero
     private var holdTimer: Timer?
     private var suppressOpenReveal = false
-    private static let holdToOpen: CFTimeInterval = 0.35   // 0.2 s opened the full panel on ordinary slow taps
+    private static let holdToOpen: CFTimeInterval = 0.16   // Quick taps skip the full panel. A second Tab engages immediately.
     private static let moveToOpen: CGFloat = 24            // real cursor movement, not jitter
     private var lastCommitAt: CFTimeInterval = 0           // the app's own cursor glide after a switch must not count as "the user moved the cursor"
     private var lensCentre: CGPoint?   // the lens's own position, eased toward the selected tile once per frame (single writer)
@@ -193,12 +235,20 @@ final class CursorAppSwitcher: NSObject {
     var onKeyDown: ((CGEvent) -> Void)?
 
     func start() {
+        guard !started else { return }
+        started = true
         let workspace = NSWorkspace.shared
         nativeSelection.start()
         workspace.notificationCenter.addObserver(self, selector: #selector(activated(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        workspace.notificationCenter.addObserver(self, selector: #selector(sessionEnded),
-            name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification] {
+            workspace.notificationCenter.addObserver(self, selector: #selector(pauseInput), name: name, object: nil)
+        }
+        for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.didWakeNotification] {
+            workspace.notificationCenter.addObserver(self, selector: #selector(resumeInput), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(sessionEnded),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let orderedWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let regularApps = Set(workspace.runningApplications.filter { $0.activationPolicy == .regular }
@@ -207,6 +257,14 @@ final class CursorAppSwitcher: NSObject {
         recent = orderedWindows.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }
             .filter { regularApps.contains($0) && seen.insert($0).inserted }
         if let app = workspace.frontmostApplication { record(app) }
+        let watchdog = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkInput() }
+        watchdog.tolerance = 0.3
+        RunLoop.main.add(watchdog, forMode: .common)
+        health = watchdog
+        checkInput()
+    }
+
+    private func installInput() {
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .mouseMoved, .leftMouseDragged]
         let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
         let callback: CGEventTapCallBack = { _, type, event, context in
@@ -218,8 +276,12 @@ final class CursorAppSwitcher: NSObject {
                 if !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) { owner.sessionEnded() }
                 if let port = owner.tap { CGEvent.tapEnable(tap: port, enable: true) }
             } else {
+                guard !owner.suspended else { return Unmanaged.passUnretained(event) }
                 if type == .keyDown { owner.onKeyDown?(event) }
-                if type == .mouseMoved || type == .leftMouseDragged { owner.keepPointerOffDockEdge(event) }
+                if type == .mouseMoved || type == .leftMouseDragged {
+                    if owner.session != nil { owner.keepPointerOffDockEdge(event) }
+                    return Unmanaged.passUnretained(event)
+                }
                 if owner.enabled {
                     if owner.handle(type, event) { return nil }
                 } else if Feature.on("nativeSwitchFollows") {
@@ -232,8 +294,10 @@ final class CursorAppSwitcher: NSObject {
             if let port = CGEvent.tapCreate(tap: location, place: .headInsertEventTap, options: .defaultTap,
                                              eventsOfInterest: mask, callback: callback,
                                              userInfo: Unmanaged.passUnretained(self).toOpaque()) {
+                guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else { CFMachPortInvalidate(port); continue }
                 tap = port
-                CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
+                tapSource = source
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
                 CGEvent.tapEnable(tap: port, enable: true)
                 mtlog("app switcher: \(enabled ? "cursor-following panel" : "Apple’s panel") ready, screen capture \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
                 MainStallWatch.start()
@@ -256,6 +320,7 @@ final class CursorAppSwitcher: NSObject {
     }
 
     @objc private func sessionEnded() {
+        focusRequest = UUID()
         nativeSelection.reset()
         swallowedKeys.removeAll()
         swallowedClick = false
@@ -290,10 +355,16 @@ final class CursorAppSwitcher: NSObject {
     private var groupLens:NSView?
     private var groupPictures:[CGWindowID:NSImageView]=[:]
     private var groupShown:pid_t?
-    private var rowCache:[pid_t:[WindowChoice]]=[:]     // listed as the switcher opens, so the sheet is instant
+    private var rowCache:[pid_t:[WindowChoice]]=[:]     // only visited apps, only until release
     private var sheetKey:[String]=[]                    // what the sheet shows now
     private var sheetHidden=false
-    private var prefetchGeneration=UUID()
+    // Bound the expensive WindowServer work, including during rapid repeated Tab.
+    private let captures: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInitiated
+        return q
+    }()
     private static func key(_ rows:[WindowChoice])->[String] { rows.map { "\($0.app.processIdentifier) \($0.id) \($0.minimized) \($0.title)" } }
     /// The pointer is on the glass while the next app's cards are still on their way: such a click must do nothing.
     private func overLoadingSheet(_ point:CGPoint)->Bool { choices.isEmpty && !sheetHidden && groupPanel?.frame.contains(cocoa(point)) == true }
@@ -363,6 +434,7 @@ final class CursorAppSwitcher: NSObject {
     private static func windowRows(_ group:[NSRunningApplication],cancelled:()->Bool={ false })->[WindowChoice] {
         var rows:[WindowChoice]=[]
         for owner in group {
+            if cancelled() { return rows }
             let root=AXUIElementCreateApplication(owner.processIdentifier)
             AXUIElementSetMessagingTimeout(root,0.4)
             for w in axAttr(root,kAXWindowsAttribute) as? [AXUIElement] ?? [] {
@@ -388,7 +460,7 @@ final class CursorAppSwitcher: NSObject {
             if groupOwner != nil { clearGroup() }
             return
         }
-        guard engaged, let state=session,let surface, fadingPanel == nil else { return }
+        guard engaged, let state=session,surface != nil, fadingPanel == nil else { return }
         let idx=state.selection.index
         let app=state.apps[idx]
         let pid=app.processIdentifier
@@ -399,46 +471,37 @@ final class CursorAppSwitcher: NSObject {
             let token=groupGeneration
             let group=instances[pid] ?? [app]
             let capture = CGPreflightScreenCaptureAccess() ? Self.windowImage : nil
-            let known=Set(thumbnails.keys)
-            var work:DispatchWorkItem!
-            if let cached=rowCache[pid], cached.count < 2 || cached.allSatisfy({ thumbnails[$0.id] != nil }) { showGroup(cached) }
-            work=DispatchWorkItem { [weak self] in
-                let rows=Self.windowRows(group) { work.isCancelled }
-                if work.isCancelled { return }
-                let results=rows
-                let shots=Shots(), pending=DispatchGroup()
-                if let capture { for row in results where row.id != 0 {
-                    DispatchQueue.global(qos:.userInteractive).async(group:pending) {
-                        if let picture=Self.thumbnail(capture,row.id,row.size) { shots.put(row.id,picture) }
-                    }
-                } }
-                if work.isCancelled { return }
-                if results.contains(where: { $0.id != 0 && !known.contains($0.id) }) { _=pending.wait(timeout:.now()+0.15) }
-                let pictures=shots.all
+            let cancellation = DispatchWorkItem {}
+            listingWork = cancellation
+            if let cached = rowCache[pid] { showGroup(cached) }
+            let queue = captures
+            listing.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+                guard !cancellation.isCancelled else { return }
+                let rows = Self.windowRows(group) { cancellation.isCancelled }
+                guard !cancellation.isCancelled else { return }
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    for (id,picture) in pictures { self.thumbnails[id]=NSImage(cgImage:picture,size:.zero) }
-                    guard self.groupGeneration == token else { return }
-                    self.rowCache[pid]=results
-                    if !self.choices.isEmpty, Self.key(results) == self.sheetKey, !self.sheetHidden {
-                        for (id,_) in pictures { if let view=self.groupPictures[id], let image=self.thumbnails[id] { SwitcherPreviews.show(image,in:view) } }
-                    } else {
-                        self.showGroup(results)
+                    guard let self, self.groupGeneration == token, self.groupOwner == pid else { return }
+                    self.rowCache[pid] = rows
+                    if self.choices.isEmpty || Self.key(rows) != self.sheetKey || self.sheetHidden {
+                        self.showGroup(rows)
                     }
                 }
-                // A slow window's picture arrives after the glass: it goes into the card that is waiting for it.
-                pending.notify(queue:.main) {
-                    let late=shots.all.filter { pictures[$0.key] == nil }
-                    guard let self, !late.isEmpty else { return }
-                    for (id,picture) in late {
-                        let image=NSImage(cgImage:picture,size:.zero)
-                        self.thumbnails[id]=image
-                        if self.groupGeneration == token, let view=self.groupPictures[id] { SwitcherPreviews.show(image,in:view) }
+                guard rows.count > 1, let capture else { return }
+                for row in rows where row.id != 0 {
+                    queue.addOperation { [weak self] in
+                        guard !cancellation.isCancelled,
+                              let image = Self.thumbnail(capture,row.id,row.size),
+                              !cancellation.isCancelled else { return }
+                        DispatchQueue.main.async {
+                            guard let self, self.groupGeneration == token, self.groupOwner == pid,
+                                  let view = self.groupPictures[row.id] else { return }
+                            let picture = NSImage(cgImage:image,size:.zero)
+                            if self.thumbnails.count < 12 { self.thumbnails[row.id] = picture }
+                            SwitcherPreviews.show(picture,in:view)
+                        }
                     }
                 }
             }
-            listingWork=work
-            listing.async(execute:work)
         }
         guard !choices.isEmpty else { return }
         let hit=groupHit(point)
@@ -465,12 +528,6 @@ final class CursorAppSwitcher: NSObject {
         ctx.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
         return ctx.makeImage()
     }
-    private final class Shots:@unchecked Sendable {
-        private let lock=NSLock()
-        private var images:[CGWindowID:CGImage]=[:]
-        func put(_ id:CGWindowID,_ image:CGImage) { lock.withLock { images[id]=image } }
-        var all:[CGWindowID:CGImage] { lock.withLock { images } }
-    }
     private func showGroup(_ rows:[WindowChoice]) {
         guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference),
               let state=session,let surface else { return }
@@ -490,7 +547,6 @@ final class CursorAppSwitcher: NSObject {
             SwitcherPreviews.layout(aspects: rows.map { $0.size.height > 0 ? $0.size.width/$0.size.height : 1.5 },maxWidth:maxWidth,maxHeight:maxHeight)
         }
         var layout=fit()
-        let capture=CGPreflightScreenCaptureAccess() && Self.windowImage != nil
         while layout.size.width > maxWidth, rows.count > 2 { rows.removeLast(); layout=fit() }
         let size=layout.size
         let place=groupPlace(size:size,resting:resting,visible:visible)
@@ -540,10 +596,10 @@ final class CursorAppSwitcher: NSObject {
         choiceViews=[]
         choiceRects=[]
         groupPictures=[:]
-        if thumbnails.count > 80 { let shown=Set(rows.map(\.id)); thumbnails=thumbnails.filter { shown.contains($0.key) } }
+
         for (i,item) in rows.enumerated() {
             let frame=layout.cards[i]
-            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.minimized || capture == false ? item.app.icon : nil,minimized:item.minimized)
+            let (card,picture)=SwitcherPreviews.card(frame:frame,title:item.title,image:thumbnails[item.id],icon:item.app.icon,minimized:item.minimized)
             groupPictures[item.id]=picture
             content.addSubview(card)
             choiceViews.append(card)
@@ -617,7 +673,10 @@ final class CursorAppSwitcher: NSObject {
             defer { swallowedClick = false }
             return swallowedClick
         }
-        guard enabled else { return false }
+        if session != nil && type == .keyDown && !event.flags.contains(.maskCommand) {
+            sessionEnded()  // a missed key-up must never turn plain Q or W into a quit or hide
+            return false
+        }
         if type == .flagsChanged {
             if session != nil && !event.flags.contains(.maskCommand) { commit(at: event.location, clicked: false) }
             return false
@@ -635,10 +694,12 @@ final class CursorAppSwitcher: NSObject {
         }
         guard type == .keyDown else { return false }
         let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-        if session == nil {
+        let first = session == nil
+        if first {
             guard key == kVK_Tab, flags == .maskCommand || flags == [.maskCommand, .maskShift],
                   open(at: event.location, reversed: flags.contains(.maskShift)) else { return false }
         } else {
+            if [kVK_ANSI_H,kVK_ANSI_Q,kVK_ANSI_W].contains(key), event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
             if (key == kVK_ANSI_W || key == kVK_ANSI_Q), let i=groupHit(event.location) {
                 if event.getIntegerValueField(.keyboardEventAutorepeat)==0 { windowAction(i,quit:key == kVK_ANSI_Q) }
                 swallowedKeys.insert(key)
@@ -658,8 +719,7 @@ final class CursorAppSwitcher: NSObject {
         }
         swallowedKeys.insert(key)
         cursorDriven = false
-        engage()
-        scheduleRender()
+        if !first { engage(); scheduleRender() }
         return true
     }
 
@@ -672,7 +732,7 @@ final class CursorAppSwitcher: NSObject {
         let running = workspace.runningApplications.filter {
             app in app.activationPolicy == .regular && !app.isTerminated && !hiddenPaths.contains { app.executableURL?.path.contains($0) ?? false }
         }
-        let byPID = Dictionary(uniqueKeysWithValues: running.map { ($0.processIdentifier, $0) })
+        let byPID = Dictionary(running.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         let seen = Set(recent)
         let ordered = recent.compactMap { byPID[$0] } + running.filter { !seen.contains($0.processIdentifier) }
         var leaders:[String:pid_t]=[:]
@@ -711,39 +771,6 @@ final class CursorAppSwitcher: NSObject {
         guard session != nil, !engaged else { return }
         engaged = true
         scheduleRender()
-        prefetchPictures()
-    }
-
-    private func prefetchPictures() {
-        guard UserDefaults.standard.bool(forKey: Self.windowPickerPreference), CGPreflightScreenCaptureAccess(),
-              let capture=Self.windowImage, let state=session else { return }
-        let groups=state.apps.map { ($0.processIdentifier, instances[$0.processIdentifier] ?? [$0]) }
-        let pids=Set(groups.flatMap { $0.1 }.map(\.processIdentifier))
-        rowCache=[:]
-        prefetchGeneration=UUID()
-        let token=prefetchGeneration        // a late answer from an earlier switcher session is dropped
-        for (pid,group) in groups {
-            DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-                let rows=Self.windowRows(group)
-                DispatchQueue.main.async { if self?.prefetchGeneration == token, self?.rowCache[pid] == nil { self?.rowCache[pid]=rows } }
-            }
-        }
-        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
-            let all=CGWindowListCopyWindowInfo([.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
-            let wanted:[(CGWindowID,CGSize)]=all.compactMap { info in
-                guard (info[kCGWindowLayer as String] as? Int) == 0, let pid=info[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
-                      let id=info[kCGWindowNumber as String] as? CGWindowID, let dictionary=info[kCGWindowBounds as String] as? NSDictionary,
-                      let bounds=CGRect(dictionaryRepresentation:dictionary), bounds.width >= 120, bounds.height >= 80 else { return nil }
-                return (id,bounds.size)
-            }
-            let shots=Shots()
-            DispatchQueue.concurrentPerform(iterations:min(wanted.count,40)) { i in
-                if let picture=Self.thumbnail(capture,wanted[i].0,wanted[i].1) { shots.put(wanted[i].0,picture) }
-            }
-            DispatchQueue.main.async {
-                for (id,picture) in shots.all { self?.thumbnails[id]=NSImage(cgImage:picture,size:.zero) }
-            }
-        }
     }
 
     /// Drive hover, magnification and drift from the display's own refresh (ProMotion included), not a fixed timer.
@@ -757,6 +784,15 @@ final class CursorAppSwitcher: NSObject {
     }
 
     @objc private func linkTick(_ link: CADisplayLink) {
+        guard self.link === link, session != nil else { return }
+        let now = CACurrentMediaTime()
+        if !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) {
+            // Give the normal flagsChanged event two frames to arrive. Never
+            // commit a stale selection after a lost release or a sleep cycle.
+            if let since = missingCommandSince {
+                if now - since > 0.085 { sessionEnded(); return }
+            } else { missingCommandSince = now }
+        } else { missingCommandSince = nil }
         if let point = CGEvent(source: nil)?.location { followCursor(to: point); updateGroup(point) }
         tickMagnify()
         keepArrow()
@@ -975,6 +1011,7 @@ final class CursorAppSwitcher: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.renderQueued = false
+            guard self.engaged else { return }
             self.render()
         }
     }
@@ -1023,6 +1060,8 @@ final class CursorAppSwitcher: NSObject {
         // A quick ⌘Tab-and-release to the previous app (the constant back-and-forth) gets its own swap animation.
         // Never engaged (no panel was shown): the previous app gets a small two-icon swap; anything else just switches, silently.
         lastCommitAt = CACurrentMediaTime()
+        let request = UUID()
+        focusRequest = request
         let direct = !clicked && !engaged && snapshot.selection.index == 1
         let quickFlip = !clicked && engaged && snapshot.selection.index == 1 && CACurrentMediaTime() - openedAt < 0.4
         if direct {
@@ -1031,7 +1070,7 @@ final class CursorAppSwitcher: NSObject {
             let kept = snapshot
             dismiss()
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.session == nil else { return }
+                guard let self, self.session == nil, self.focusRequest == request, !app.isTerminated else { return }
                 self.session = kept
                 self.suppressOpenReveal = true
                 self.render()
@@ -1043,8 +1082,6 @@ final class CursorAppSwitcher: NSObject {
         }
         guard !app.isTerminated else { return }
         let displays = NSScreen.screens.map(display(for:))
-        let request = UUID()
-        focusRequest = request
         if app.isHidden { app.unhide() }
         _ = app.activate(options: [])
         bringForward(app, target: display(for: screen), displays: displays, request: request, attempt: 0, moveWindow: clicked, anchor: popAnchor)
@@ -1204,6 +1241,7 @@ final class CursorAppSwitcher: NSObject {
     /// Moves the cursor onto the focused window (unless it is already over it).
     private func pointCursor(at window: AXUIElement, app: NSRunningApplication, anchor: CGPoint?) {
         popOut(window, app: app, anchor: anchor)
+        let request = focusRequest
         windows.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self, let frame = self.frame(of: window) else { return }
             let now = CGEvent(source: nil)?.location ?? .zero
@@ -1214,7 +1252,7 @@ final class CursorAppSwitcher: NSObject {
                 return CGGetDisplaysWithPoint(p, 1, &id, &n) == .success && n > 0 ? id : nil
             }
             guard let to = displayID(centre), displayID(now) != to else { return }
-            DispatchQueue.main.async { self.glideCursor(from: now, to: centre) }
+            DispatchQueue.main.async { guard self.focusRequest == request, self.session == nil, app.isActive else { return }; self.glideCursor(from: now, to: centre) }
             mtlog("app switcher: cursor gliding to the other display")
         }
     }
@@ -1231,6 +1269,13 @@ final class CursorAppSwitcher: NSObject {
 #if SWITCHER_HARNESS
     // Test-only (compiled into the separate harness, never the app): drive a session without keys, mouse or taps.
     var testRows: [String] = []
+    var testSession: Bool { session != nil }
+    var testEngaged: Bool { engaged }
+    var testClean: Bool { session == nil && link == nil && listingWork == nil && thumbnails.isEmpty && holdTimer == nil }
+    func testInput(_ type: CGEventType, _ event: CGEvent) -> Bool { handle(type,event) }
+    func testPause() { pauseInput() }
+    func testDisable() { if let tap { CGEvent.tapEnable(tap:tap,enable:false) }; checkInput() }
+    func testInvalidate() { if let tap { CFMachPortInvalidate(tap) }; nextRetry = 0; checkInput() }
     func testOpen(_ apps: [NSRunningApplication], on screen: NSScreen) {
         var sel = SwitcherSelection(index: 0, count: apps.count); sel.index = min(1, apps.count - 1)
         session = Session(apps: apps, selection: sel, screen: screen, pointer: CGPoint(x: 0, y: 0))
@@ -1259,6 +1304,10 @@ final class CursorAppSwitcher: NSObject {
 
     private func dismiss(_ reason: Reveal = .cancel, direct: Bool = false) {
         clearGroup()
+        captures.cancelAllOperations()
+        thumbnails.removeAll()
+        rowCache.removeAll()
+        missingCommandSince = nil
         timer?.invalidate()
         holdTimer?.invalidate()
         holdTimer = nil

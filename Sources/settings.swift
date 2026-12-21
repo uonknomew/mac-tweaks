@@ -431,6 +431,10 @@ struct SettingsView: View {
                 TweakRow(title: "Cursor-following app switcher",
                          detail: "⌘Tab opens a Liquid Glass switcher on the display your pointer is on, and a clicked app comes to that display; letting go of ⌘ or pressing ↩ takes the pointer to the app instead. Hover a tile and press Q to quit it, H or W to hide it.",
                          on: m.bind({ a.appSwitcher.enabled }, { a.appSwitcher.enabled = $0 }))
+                TweakRow(title: "Show windows for the selected app",
+                         detail: "When an app has several windows, choose one above its icon. Screen Recording adds thumbnails.",
+                         on: m.bind({ UserDefaults.standard.bool(forKey:"CursorAppSwitcherWindowPickerEnabled") },
+                                    { UserDefaults.standard.set($0,forKey:"CursorAppSwitcherWindowPickerEnabled") }))
                 TweakRow(title: "Apple's ⌘Tab brings the window along",
                          detail: "With the switcher above off, the app you pick in the normal ⌘Tab still moves to the display your pointer is on.",
                          on: m.key("nativeSwitchFollows"))
@@ -466,6 +470,9 @@ struct SettingsView: View {
                         Text("⌘Space belongs to Spotlight until you turn that off in Keyboard Shortcuts.").font(.caption).foregroundStyle(Color.tweakDetail)
                     }
                 }
+                TweakRow(title: "Emoji & Symbols shortcut",
+                         detail: "Press ⌥⌘E to open the emoji picker from any app.",
+                         on: m.bind({ a.launcher.emojiShortcutEnabled }, { a.launcher.emojiShortcutEnabled = $0 }))
                 TweakRow(title: "Web answers and suggestions",
                          detail: "Sends what you type in the launcher to Google (suggestions), Wikipedia, Open-Meteo (weather and places) and frankfurter.dev (currency). Off: nothing is sent while you type.",
                          on: m.key("launcherWeb"))
@@ -530,7 +537,7 @@ struct SettingsView: View {
                          status: a.mirror.status,
                          on: m.bind({ a.mirror.enabled }, { a.mirror.enabled = $0 }))
                 TweakRow(title: "iPhone audio plays on this Mac",
-                         detail: "With the iPhone connected by cable, its sound plays through the Mac, so AirPods connected to the Mac hear both.",
+                         detail: "Only while AirPods are connected to the Mac as its sound output: with the iPhone on a cable, you hear it through them too. While it runs, the iPhone shows its 9:41 recording status bar.",
                          status: a.iPhoneAudio.status,
                          on: m.bind({ a.iPhoneAudio.enabled }, { a.iPhoneAudio.enabled = $0 }))
             }

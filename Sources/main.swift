@@ -455,6 +455,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let open = NSMenuItem(title: "Mac Tweaks Settings…", action: #selector(openSettings), keyEquivalent: ",")
         open.target = self
         menu.addItem(open)
+        #if PERSONAL
+        let wireless = NSMenuItem(title: "Wireless iPhone…", action: #selector(openWirelessPhone), keyEquivalent: "")
+        wireless.target = self
+        wireless.image = NSImage(systemSymbolName: "iphone", accessibilityDescription: nil)
+        menu.addItem(wireless)
+        #endif
         menu.addItem(.separator())
         let controls = NSMenuItem(title: "Microphone and Trackpad", action: nil, keyEquivalent: "")
         let controlMenu = NSMenu(title: "Microphone and Trackpad")
@@ -526,6 +532,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The menu has no switches any more; kept so the settings window can ask for a refresh.
     func syncMenu() {}
+
+    #if PERSONAL
+    @objc func openWirelessPhone() {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Mac Tweaks/Wireless iPhone/Wireless iPhone.app")
+        NSWorkspace.shared.openApplication(at: path, configuration: .init()) { _, error in
+            if let error { DispatchQueue.main.async { NSAlert(error: error).runModal() } }
+        }
+    }
+    #endif
 
     @objc func openSettings() { settings.show() }
 
