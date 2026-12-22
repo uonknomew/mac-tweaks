@@ -315,21 +315,6 @@ struct SettingsView: View {
         switch p {
         case .general:
             TweakSection {
-                HStack {
-                    Image(systemName: m.accessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(m.accessibility ? .green : .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(m.accessibility ? "Accessibility is allowed" : "Accessibility is needed")
-                        Text(m.accessibility ? "All tweaks can work." : "Turn on Mac Tweaks in Privacy & Security → Accessibility.")
-                            .font(.callout).foregroundStyle(Color.tweakDetail)
-                    }
-                    Spacer()
-                    if !m.accessibility {
-                        Button("Open Privacy & Security") {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-                        }
-                    }
-                }
                 Toggle(isOn: Binding(get: { m.openAtLogin }, set: { m.setOpenAtLogin($0) })) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Open at login")
@@ -339,11 +324,15 @@ struct SettingsView: View {
                 .toggleStyle(SettingsSwitch())
                 .disabled(m.launchAgentManaged)
             }
+            TweakSection { PermissionsPanel() }
             TweakSection {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
                 LabeledContent("Source") { Link("github.com/uonknomew/mac-tweaks", destination: repoURL) }
                 LabeledContent("Log") {
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([logURL]) }
+                    HStack {
+                        Button("Copy Diagnostics") { copyDiagnostics() }
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([logURL]) }
+                    }
                 }
             }
 
@@ -544,6 +533,15 @@ struct SettingsView: View {
 
         case .files:
             TweakSection {
+                TweakRow(title: "Keep Awake",
+                         detail: "Stops the Mac sleeping while a render or download runs. Switches itself off after the time you pick, and never stays on after a restart.",
+                         status: KeepAwake.shared.status,
+                         on: m.bind({ KeepAwake.shared.enabled }, { KeepAwake.shared.enabled = $0 })) {
+                    Picker("For", selection: Binding(get: { KeepAwake.shared.minutes }, set: { v in m.write { KeepAwake.shared.minutes = v; if KeepAwake.shared.enabled { KeepAwake.shared.enabled = false; KeepAwake.shared.enabled = true } }; m.objectWillChange.send() })) {
+                        ForEach(KeepAwake.choices, id: \.1) { Text($0.0).tag($0.1) }
+                    }
+                    .onAppear { KeepAwake.shared.onChange = { m.objectWillChange.send() } }
+                }
                 TweakRow(title: "Move Finder files into ChatGPT", detail: "Cut with ⌘X, then paste with ⌘V. After the attachment appears, the original moves to Trash. A copy stays in Mac Tweaks’ Chat Attachments folder.", on: m.key("chatFileMove"))
                 TweakRow(title: "Copy Downloads to iCloud Drive",
                          detail: "Everything in Downloads is mirrored one way to iCloud Drive/Downloads, so you can reach it from your phone. Nothing is copied back. A different file of the same name already there goes to Trash first.",

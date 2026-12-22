@@ -7,10 +7,35 @@ import Network
 // Spotify's trackpad finger-down/lift phases to its Spicetify extension. Needs Accessibility. Kept running by its LaunchAgent.
 
 let logURL = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/MacTweaks.log")
+/// One open handle on a serial queue. Past 5 MB the log moves to MacTweaks.log.1 (one old copy), and a line that repeats
+/// back to back is written once, followed by how many more times it came.
+private let logQueue = DispatchQueue(label: "com.uonknomew.mactweaks.log")
+private var logHandle: FileHandle?
+private var logLast = "", logRepeats = 0
 func mtlog(_ s: String) {
-    let line = "\(Date()) \(s)\n"
-    if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
-    else { try? line.write(to: logURL, atomically: true, encoding: .utf8) }
+    let now = Date()
+    logQueue.async {
+        func write(_ text: String) {
+            if logHandle == nil {
+                if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
+                logHandle = try? FileHandle(forWritingTo: logURL)
+                logHandle?.seekToEndOfFile()
+            }
+            if let h = logHandle, h.offsetInFile > 5_000_000 {
+                try? h.close(); logHandle = nil
+                let old = logURL.appendingPathExtension("1")
+                try? FileManager.default.removeItem(at: old)
+                try? FileManager.default.moveItem(at: logURL, to: old)
+                FileManager.default.createFile(atPath: logURL.path, contents: nil)
+                logHandle = try? FileHandle(forWritingTo: logURL)
+            }
+            logHandle?.write(text.data(using: .utf8)!)
+        }
+        if s == logLast { logRepeats += 1; return }
+        if logRepeats > 0 { write("\(now) (last message repeated \(logRepeats) more times)\n"); logRepeats = 0 }
+        logLast = s
+        write("\(now) \(s)\n")
+    }
 }
 
 // MARK: - No Game Mode rocket
