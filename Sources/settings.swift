@@ -526,7 +526,7 @@ struct SettingsView: View {
                          status: a.mirror.status,
                          on: m.bind({ a.mirror.enabled }, { a.mirror.enabled = $0 }))
                 TweakRow(title: "iPhone audio plays on this Mac",
-                         detail: "Only while AirPods are connected to the Mac as its sound output: with the iPhone on a cable, you hear it through them too. While it runs, the iPhone shows its 9:41 recording status bar.",
+                         detail: "Only while AirPods are connected to the Mac as its sound output: with the iPhone on a cable, you hear it through them too. The iPhone shows a purple screen-share pill while it plays. Needs iOS 27 and pymobiledevice3.",
                          status: a.iPhoneAudio.status,
                          on: m.bind({ a.iPhoneAudio.enabled }, { a.iPhoneAudio.enabled = $0 }))
             }
