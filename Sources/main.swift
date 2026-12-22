@@ -528,7 +528,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         MenuBarHider.shared.start()
         NativeSearchCenter.shared.start()
         SafariMerge.shared.start()
-        noRocket.start(); missionKeys.start(); nativeTabs.start(); dockWatch.start(); mediaKeys.start(); (Feature.on("spotifyBridge") ? scrollPhases.start() : ()); downloadsSync.start(); discord.start(); altSignIn.start(); janitor.start(); airPodsGuard.start(); iPhoneAudio.start(); mirror.start(); windowMotion.start(); GlassRing.shared.start(); sideChord.start()
+        noRocket.start(); missionKeys.start(); nativeTabs.start(); dockWatch.start(); mediaKeys.start(); (Feature.on("spotifyBridge") ? scrollPhases.start() : ()); downloadsSync.start(); discord.start(); altSignIn.start(); janitor.start(); airPodsGuard.start(); iPhoneAudio.start(); LowSpace.shared.start(); mirror.start(); windowMotion.start(); GlassRing.shared.start(); sideChord.start()
         #if PERSONAL
         startPersonal()   // tweaks for one particular Mac, kept out of the public source (Personal/)
         #endif

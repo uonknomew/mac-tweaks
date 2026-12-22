@@ -542,6 +542,9 @@ struct SettingsView: View {
                     }
                     .onAppear { KeepAwake.shared.onChange = { m.objectWillChange.send() } }
                 }
+                TweakRow(title: "Low disk space card",
+                         detail: "Under 40 GB free, a card appears at the top right with a Clean up button that empties the Trash and clears app caches. Click the card to look at the Trash first; × keeps it quiet for a day. Finder empties the Trash, so macOS asks once to let Mac Tweaks control Finder.",
+                         on: m.bind({ LowSpace.shared.enabled }, { LowSpace.shared.enabled = $0 }))
                 TweakRow(title: "Move Finder files into ChatGPT", detail: "Cut with ⌘X, then paste with ⌘V. After the attachment appears, the original moves to Trash. A copy stays in Mac Tweaks’ Chat Attachments folder.", on: m.key("chatFileMove"))
                 TweakRow(title: "Copy Downloads to iCloud Drive",
                          detail: "Everything in Downloads is mirrored one way to iCloud Drive/Downloads, so you can reach it from your phone. Nothing is copied back. A different file of the same name already there goes to Trash first.",
