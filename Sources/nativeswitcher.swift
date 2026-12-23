@@ -247,7 +247,8 @@ final class CursorAppSwitcher: NSObject {
         for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.didWakeNotification] {
             workspace.notificationCenter.addObserver(self, selector: #selector(resumeInput), name: name, object: nil)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(sessionEnded),
+        screenLayout = Self.currentLayout()
+        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let orderedWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
@@ -317,6 +318,21 @@ final class CursorAppSwitcher: NSObject {
         recent.removeAll { $0 == app.processIdentifier }
         recent.insert(app.processIdentifier, at: 0)
         if recent.count > 100 { recent.removeLast() }
+    }
+
+    private var screenLayout: [CGRect] = []
+    private static func currentLayout() -> [CGRect] { NSScreen.screens.map(\.frame) }
+
+    /// macOS also posts this when only the Dock changes side, which dockedges does each time the pointer enters another
+    /// display. Only a real display change (plugged, unplugged, moved, resized) may close the switcher or cancel a focus.
+    @objc private func screensChanged() {
+        let now = Self.currentLayout()
+        guard now != screenLayout else {
+            if session != nil { mtlog("app switcher: Dock changed side, staying open") }
+            return
+        }
+        screenLayout = now
+        sessionEnded()
     }
 
     @objc private func sessionEnded() {

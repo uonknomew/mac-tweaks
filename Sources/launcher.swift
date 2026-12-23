@@ -1627,7 +1627,14 @@ final class GlassLauncher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     func start() {
         reindex()
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.panel?.orderOut(nil) }
+        // macOS also posts this when only the Dock changes side (every display crossing): that must not close an open panel.
+        var layout = NSScreen.screens.map(\.frame)
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            let now = NSScreen.screens.map(\.frame)
+            guard now != layout else { return }
+            layout = now
+            self?.dismiss(cancel: true)
+        }
         if enabled { registerHotKey() }
         registerEmojiHotKey()
         // A shared Carbon hot key goes to whoever registered it last. If Raycast (or another launcher) starts later and

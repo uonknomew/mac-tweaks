@@ -120,7 +120,7 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
     func start() {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screensChanged),
             name: NSWorkspace.didWakeNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+        NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         screensChanged()
         if defaults.object(forKey: enabledKey) as? Bool ?? true { beginTracking() }
@@ -157,8 +157,17 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private var layout: [CGRect] = []
+
+    /// Our own side changes post this too. Only a real layout change may reset the tracking, otherwise a side still
+    /// waiting for the Dock to hide is forgotten.
+    @objc private func screenParametersChanged() {
+        if NSScreen.screens.map(\.frame) != layout { screensChanged() }
+    }
+
     @objc private func screensChanged() {
         let screens = NSScreen.screens
+        layout = screens.map(\.frame)
         let lowestMidY = Self.lowestLandscapeMidY(in: screens)
         let overrides = defaults.dictionary(forKey: Self.configurationKey) ?? [:]
         assignments = screens.compactMap {
@@ -191,6 +200,7 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
             lastDisplay = display.identifier
             pendingDisplay = display
             pendingSince = nil
+            pressedFor = nil
             flushPendingEdge(reason: "entered \(display.name)")
         }
         // Set the side just before the pointer reaches it so Dock can handle its own edge reveal.
@@ -218,6 +228,7 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
 
     /// Collapse whatever the Dock has open. An open folder/stack is a child group of its Dock item; pressing that item again
     /// closes it and the auto-hide Dock slides away. (Escape posted to the Dock does nothing for stacks.)
+    private var pressedFor: String?
     private func dismissDock() {
         guard let pid = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.dock" })?.processIdentifier else { return }
         let app = AXUIElementCreateApplication(pid)
@@ -227,10 +238,15 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
             return AXUIElementCopyAttributeValue(e, n as CFString, &x) == .success ? x : nil
         }
         var closed = false
+        // One press closes an open folder/stack; a second one would open it again. A menu's item is never pressed: that
+        // would open its app.
+        let mayPress = pressedFor != pendingDisplay?.identifier
         let top = (attr(app, kAXChildrenAttribute) as? [AXUIElement]) ?? []
         for list in top where (attr(list, kAXRoleAttribute) as? String) == "AXList" {
             for item in (attr(list, kAXChildrenAttribute) as? [AXUIElement]) ?? [] {
-                if let open = attr(item, kAXChildrenAttribute) as? [AXUIElement], !open.isEmpty {
+                if mayPress, let open = attr(item, kAXChildrenAttribute) as? [AXUIElement], !open.isEmpty,
+                   !open.contains(where: { (attr($0, kAXRoleAttribute) as? String) == kAXMenuRole }) {
+                    pressedFor = pendingDisplay?.identifier
                     AXUIElementPerformAction(item, kAXPressAction as CFString)
                     closed = true
                 }
