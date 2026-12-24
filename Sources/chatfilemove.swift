@@ -5,7 +5,8 @@ final class ChatFileMove {
     static let shared=ChatFileMove()
     private let board=NSPasteboard.general
     private let worker=DispatchQueue(label:"MacTweaks.ChatFiles",qos:.userInitiated)
-    private var cutVersion:Int?
+    private var cutVersion:Int? { didSet { cut.value = cutVersion != nil } }
+    private let cut=Shared(false)
     private var request=UUID()
     private var waiting=false
     private struct Staged {
@@ -23,26 +24,41 @@ final class ChatFileMove {
         guard let v=axAttr(e,k),CFGetTypeID(v)==AXUIElementGetTypeID() else{return nil}
         return (v as! AXUIElement)
     }
+    /// Input thread, for ⌘X, ⌘C and ⌘V.
     func handle(_ e:CGEvent)->Bool {
+        guard Feature.on("chatFileMove") else{return false}
         let code=e.getIntegerValueField(.keyboardEventKeycode)
-        guard code==7 || code==9 || code==8,Feature.on("chatFileMove"),
-              e.flags.intersection([.maskCommand,.maskAlternate,.maskControl,.maskShift]) == .maskCommand,
-              e.getIntegerValueField(.keyboardEventAutorepeat)==0,let app=NSWorkspace.shared.frontmostApplication else{return false}
-        if code != 9 {
-            cutVersion=nil
-            request=UUID()
-            guard code==7,app.bundleIdentifier=="com.apple.finder",let f=focused(app.processIdentifier),
-                  let role=axAttr(f,kAXRoleAttribute) as? String,!["AXTextField","AXTextArea","AXComboBox"].contains(role) else{return false}
-            let version=board.changeCount,token=request
-            e.setIntegerValueField(.keyboardEventKeycode,value:8)
-            watchCopy(version,token,20)
-            return false
+        if code==9 {
+            guard cut.value,FrontApp.bundle=="com.openai.codex" else{return false}
+            return InputHub.shared.ask(0.08,finish:0.3) { self.pasteInChat() }
         }
-        guard !waiting,app.bundleIdentifier=="com.openai.codex",cutVersion==board.changeCount,
+        if code==7,FrontApp.bundle=="com.apple.finder",InputHub.shared.ask(0.08,{ self.cutInFinder() }) {
+            e.setIntegerValueField(.keyboardEventKeycode,value:8)
+        } else {
+            InputHub.onMain { self.forget() }
+        }
+        return false
+    }
+    private func forget() {
+        cutVersion=nil
+        request=UUID()
+    }
+    private func cutInFinder()->(()->Void)? {
+        guard let app=NSWorkspace.shared.frontmostApplication,app.bundleIdentifier=="com.apple.finder",let f=focused(app.processIdentifier),
+              let role=axAttr(f,kAXRoleAttribute) as? String,!["AXTextField","AXTextArea","AXComboBox"].contains(role) else{return nil}
+        forget()
+        let version=board.changeCount,token=request
+        return { self.watchCopy(version,token,20) }
+    }
+    private func pasteInChat()->(()->Void)? {
+        guard !waiting,let app=NSWorkspace.shared.frontmostApplication,app.bundleIdentifier=="com.openai.codex",cutVersion==board.changeCount,
               let f=focused(app.processIdentifier),axAttr(f,kAXRoleAttribute) as? String=="AXTextArea",
               let parent=element(f,kAXParentAttribute),let area=element(parent,kAXParentAttribute),
               let urls=board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL],!urls.isEmpty,
-              Set(urls.map{$0.lastPathComponent}).count==urls.count else{return false}
+              Set(urls.map{$0.lastPathComponent}).count==urls.count else{return nil}
+        return { self.attach(urls,app,f,area) }
+    }
+    private func attach(_ urls:[URL],_ app:NSRunningApplication,_ f:AXUIElement,_ area:AXUIElement) {
         let token=request,version=board.changeCount
         waiting=true
         cutVersion=nil
@@ -59,7 +75,6 @@ final class ChatFileMove {
                 confirm(files,area,before,token,24)
             }
         }
-        return true
     }
     private func watchCopy(_ old:Int,_ token:UUID,_ tries:Int) {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.035) { [self] in

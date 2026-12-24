@@ -5,31 +5,16 @@ import ApplicationServices
 /// Spotify and Music are driven directly; any other app is searched (through Accessibility) for its Play / Pause
 /// button, which covers video players and web pages such as YouTube. If nothing is found the key goes through as usual.
 final class MediaKeyRouter {
-    private var tap: CFMachPort?
-    private let work = DispatchQueue(label: "com.uonknomew.mactweaks.mediakeys")
+    private let work = DispatchQueue(label: "com.uonknomew.mactweaks.mediakeys", qos: .userInitiated)
+    private let scripts = DispatchQueue(label: "com.uonknomew.mactweaks.mediakeys.script", qos: .userInitiated)   // a player that hangs must not hold up the next key
     private static let systemDefined = CGEventType(rawValue: 14)!
-    private var swallowedUp = false
+    // the fields NSEvent calls subtype and data1, read without making an NSEvent of every one
+    private static let subtype = CGEventField(rawValue: 99)!, data1 = CGEventField(rawValue: 149)!
+    private var held = false                                       // input thread
+    private let sentOn = Shared((count: 0, until: DispatchTime.now()))
 
     func start() {
-        let mask = CGEventMask(1) << CGEventMask(MediaKeyRouter.systemDefined.rawValue)
-        let callback: CGEventTapCallBack = { _, type, event, context in
-            guard let context else { return Unmanaged.passUnretained(event) }
-            let router = Unmanaged<MediaKeyRouter>.fromOpaque(context).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let tap = router.tap { CGEvent.tapEnable(tap: tap, enable: true) }
-                return Unmanaged.passUnretained(event)
-            }
-            return router.handle(event) ? nil : Unmanaged.passUnretained(event)
-        }
-        guard let port = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                           eventsOfInterest: mask, callback: callback,
-                                           userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            mtlog("media keys: tap unavailable")
-            return
-        }
-        tap = port
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
+        InputHub.shared.watch(.device, order: 40, [Self.systemDefined]) { [unowned self] _, event in filter(event) ? nil : event }
         mtlog("media keys: play/pause follows the cursor")
         // Ask for permission to drive Spotify / Music up front, so the prompt appears once, here, not mid-keypress.
         // Off the main thread: the check blocks until you answer the system prompt, and on main that froze
@@ -41,21 +26,38 @@ final class MediaKeyRouter {
         }
     }
 
-    private func handle(_ event: CGEvent) -> Bool {
-        guard Feature.on("mediaKeys") else { return false }
-        guard let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return false }
-        let code = (ns.data1 & 0xFFFF0000) >> 16
-        let flags = ns.data1 & 0x0000FFFF
-        guard code == 16 else { return false }                       // NX_KEYTYPE_PLAY
-        let down = ((flags & 0xFF00) >> 8) == 0xA
-        if !down { defer { swallowedUp = false }; return swallowedUp }
-        if flags & 0x1 != 0 { return false }                          // key repeat
+    /// Input thread: the key is kept back at once and the search for a player runs in the background. If there is none,
+    /// the same key is sent again for macOS to handle.
+    private func filter(_ event: CGEvent) -> Bool {
+        guard Feature.on("mediaKeys"), event.getIntegerValueField(Self.subtype) == 8 else { return false }
+        let data = event.getIntegerValueField(Self.data1)
+        guard (data >> 16) & 0xFFFF == 16 else { return false }      // NX_KEYTYPE_PLAY
+        if sentOn.with({ s in guard s.count > 0, .now() < s.until else { return false }; s.count -= 1; return true }) { return false }
+        guard (data >> 8) & 0xFF == 0xA else { defer { held = false }; return held }
+        if data & 1 != 0 { return held }                             // key repeat
+        guard !FrontApp.playing else { return false }
+        held = true
         let point = event.location
-        guard let (pid, bundle) = windowOwner(at: point) else { return false }
-        let handled = toggle(pid: pid, bundle: bundle, at: point)
-        mtlog("media keys: \(bundle) under the cursor → \(handled ? "toggled" : "no player found, key passed through")")
-        swallowedUp = handled
-        return handled
+        work.async { [self] in
+            guard let (pid, bundle) = windowOwner(at: point) else { return sendOn() }
+            let handled = toggle(pid: pid, bundle: bundle, at: point)
+            mtlog("media keys: \(bundle) under the cursor → \(handled ? "toggled" : "no player found, key passed on")")
+            if !handled { sendOn() }
+        }
+        return true
+    }
+
+    private func sendOn() {
+        sentOn.value = (2, .now() + 0.5)
+        for event in Self.playKey() { event.post(tap: .cghidEventTap) }
+    }
+
+    /// Play/pause pressed and let go.
+    private static func playKey() -> [CGEvent] {
+        [0xA00, 0xB00].compactMap { flags in
+            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(flags)),
+                               timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: (16 << 16) | flags, data2: -1)?.cgEvent
+        }
     }
 
     private func windowOwner(at point: CGPoint) -> (pid_t, String)? {
@@ -100,17 +102,12 @@ final class MediaKeyRouter {
 
     /// The play/pause media key, posted straight to one app instead of to whatever is "now playing".
     private func postPlayPause(to pid: pid_t) -> Bool {
-        for down in [true, false] {
-            let flags = down ? 0xA00 : 0xB00
-            let data1 = (16 << 16) | flags
-            NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(flags)),
-                               timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: data1, data2: -1)?.cgEvent?.postToPid(pid)
-        }
+        for event in Self.playKey() { event.postToPid(pid) }
         return true
     }
 
     private func script(_ source: String) -> Bool {
-        work.async { var error: NSDictionary?; NSAppleScript(source: source)?.executeAndReturnError(&error)
+        scripts.async { var error: NSDictionary?; NSAppleScript(source: source)?.executeAndReturnError(&error)
             if let error { mtlog("media keys: AppleScript failed \(error)") } }
         return true
     }

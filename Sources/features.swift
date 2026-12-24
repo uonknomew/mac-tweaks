@@ -40,21 +40,21 @@ enum Feature {
     static func register() { UserDefaults.standard.register(defaults: defaults) }
 
     // Read from event taps many times a second, so cached; changes go through `set`.
-    private static var cache: [String: Bool] = [:]
-    private static let lock = NSLock()
+    private static let cache = Shared<[String: Bool]>([:])
 
     static func on(_ key: String) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if let v = cache[key] { return v }
-        let v = UserDefaults.standard.bool(forKey: key)
-        cache[key] = v
-        return v
+        cache.with {
+            if let v = $0[key] { return v }
+            let v = UserDefaults.standard.bool(forKey: key)
+            $0[key] = v
+            return v
+        }
     }
 
     static func set(_ key: String, _ value: Bool) {
-        lock.lock(); cache[key] = value; lock.unlock()
+        cache.with { $0[key] = value }
         UserDefaults.standard.set(value, forKey: key)
     }
 
-    static func forget(_ key: String) { lock.lock(); cache[key] = nil; lock.unlock() }
+    static func forget(_ key: String) { cache.with { $0[key] = nil } }
 }

@@ -130,59 +130,41 @@ final class CursorAppSwitcher: NSObject {
     }
 
     private var focusRequest = UUID()
-    private var tap: CFMachPort?
-    private var tapSource: CFRunLoopSource?
-    private var health: Timer?
     private var missingCommandSince: CFTimeInterval?
     private var started = false
-    private var suspended = false
-    private var nextRetry: CFTimeInterval = 0
+
+    // What the input thread needs to know. `sent` counts the events on their way to the main thread: until they are dealt
+    // with, the input thread goes by `open`, what they will have led to.
+    private let paused = Shared(false)
+    private let gate = Shared((open: false, sent: 0))
+    private let fences = Shared<[DockFence]>([])
+    private var open = false, heldKeys = Set<Int>(), heldClick = false      // input thread only
 
     @objc private func pauseInput() {
-        suspended = true
+        paused.value = true
         sessionEnded()
     }
 
     @objc private func resumeInput() {
-        suspended = false
+        paused.value = false
         sessionEnded()
-        nextRetry = 0
-        checkInput()
     }
 
-    private func checkInput() {
-        guard !suspended else { return }
-        if let tap, CFMachPortIsValid(tap), let tapSource, CFRunLoopSourceIsValid(tapSource) {
-            if !CGEvent.tapIsEnabled(tap: tap) {
-                sessionEnded()
-                CGEvent.tapEnable(tap: tap, enable: true)
-                if CGEvent.tapIsEnabled(tap: tap) { mtlog("app switcher: input restored"); return }
-            } else { return }
-        }
-        sessionEnded()
-        if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        tap = nil
-        tapSource = nil
-        guard CACurrentMediaTime() >= nextRetry, AXIsProcessTrusted() else { return }
-        nextRetry = CACurrentMediaTime() + 5
-        installInput()
-    }
-
-    var inputReady: Bool {
-        guard let tap, CFMachPortIsValid(tap) else { return false }
-        return CGEvent.tapIsEnabled(tap: tap)
-    }
     private var recent: [pid_t] = []
-    private var session: Session?
+    private var session: Session? {
+        didSet {
+            guard (session == nil) != (oldValue == nil) else { return }
+            let shown = session != nil && !flipping
+            fences.value = shown ? DockFence.all() : []
+            gate.with { $0.open = shown }
+        }
+    }
     private var timer: Timer?
     private var surface: Surface?
     private var glide: SelectionGlide?
     private var revealTimer: Timer?
     private var departingPanel: NSPanel?
     private var fadingPanel: NSPanel?
-    private var swallowedKeys = Set<Int>()
-    private var swallowedClick = false
     private var renderQueued = false
     private var magnifyRects: [pid_t: (rect: NSRect, index: Int)] = [:]
     private var magnifyScale: [pid_t: CGFloat] = [:]
@@ -201,6 +183,7 @@ final class CursorAppSwitcher: NSObject {
     private var openOrigin = CGPoint.zero
     private var holdTimer: Timer?
     private var suppressOpenReveal = false
+    private var flipping = false                   // `session` is only there to draw the flip, no keys belong to it
     private static let holdToOpen: CFTimeInterval = 0.16   // Quick taps skip the full panel. A second Tab engages immediately.
     private static let moveToOpen: CGFloat = 24            // real cursor movement, not jitter
     private var lastCommitAt: CFTimeInterval = 0           // the app's own cursor glide after a switch must not count as "the user moved the cursor"
@@ -232,7 +215,7 @@ final class CursorAppSwitcher: NSObject {
             self.place(app, on: display, connectedDisplays: NSScreen.screens.map(self.display(for:)))
         }
     )
-    var onKeyDown: ((CGEvent) -> Void)?
+    var onScreenshotKey: ((CGEvent) -> Void)?       // ⌘⇧5, on its way to macOS
 
     func start() {
         guard !started else { return }
@@ -258,54 +241,74 @@ final class CursorAppSwitcher: NSObject {
         recent = orderedWindows.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }
             .filter { regularApps.contains($0) && seen.insert($0).inserted }
         if let app = workspace.frontmostApplication { record(app) }
-        let watchdog = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkInput() }
-        watchdog.tolerance = 0.3
-        RunLoop.main.add(watchdog, forMode: .common)
-        health = watchdog
-        checkInput()
+        InputHub.shared.watch(.device, order: 50, [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .mouseMoved, .leftMouseDragged]) {
+            [unowned self] type, event in filter(type, event) ? nil : event
+        }
+        // A gap must not close the switcher under a held ⌘: only reset if the key was let go meanwhile.
+        InputHub.shared.afterGap { [weak self] in
+            if !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) { self?.sessionEnded() }
+        }
+        mtlog("app switcher: \(enabled ? "cursor-following panel" : "Apple’s panel") ready, screen capture \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
+        MainStallWatch.start()
     }
 
-    private func installInput() {
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .mouseMoved, .leftMouseDragged]
-        let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
-        let callback: CGEventTapCallBack = { _, type, event, context in
-            guard let context else { return Unmanaged.passUnretained(event) }
-            let owner = Unmanaged<CursorAppSwitcher>.fromOpaque(context).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                mtlog("app switcher: event tap was disabled (\(type == .tapDisabledByTimeout ? "callback too slow" : "user input")), re-enabling")
-                // A stall must not close the switcher under a held ⌘: only reset if the key was let go meanwhile.
-                if !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) { owner.sessionEnded() }
-                if let port = owner.tap { CGEvent.tapEnable(tap: port, enable: true) }
-            } else {
-                guard !owner.suspended else { return Unmanaged.passUnretained(event) }
-                if type == .keyDown { owner.onKeyDown?(event) }
-                if type == .mouseMoved || type == .leftMouseDragged {
-                    if owner.session != nil { owner.keepPointerOffDockEdge(event) }
-                    return Unmanaged.passUnretained(event)
-                }
-                if owner.enabled {
-                    if owner.handle(type, event) { return nil }
-                } else if Feature.on("nativeSwitchFollows") {
-                    owner.nativeSelection.observe(type, event)
-                }
-            }
-            return Unmanaged.passUnretained(event)
+    private static let panelKeys: Set<Int> = [kVK_Tab, kVK_LeftArrow, kVK_UpArrow, kVK_ANSI_Grave, kVK_RightArrow, kVK_DownArrow, kVK_Escape,
+                                              kVK_Return, kVK_ANSI_KeypadEnter, kVK_ANSI_H, kVK_ANSI_W, kVK_ANSI_Q]
+
+    /// Input thread: true = swallow. ⌘Tab and the keys of the open panel are taken at once and acted on in the main
+    /// thread's next turn; only a click on the open panel has to wait for an answer.
+    private func filter(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if type == .mouseMoved || type == .leftMouseDragged {
+            let fences = fences.value
+            if !fences.isEmpty { DockFence.hold(event, fences) }
+            return false
         }
-        for location in [CGEventTapLocation.cghidEventTap, .cgSessionEventTap] {
-            if let port = CGEvent.tapCreate(tap: location, place: .headInsertEventTap, options: .defaultTap,
-                                             eventsOfInterest: mask, callback: callback,
-                                             userInfo: Unmanaged.passUnretained(self).toOpaque()) {
-                guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else { CFMachPortInvalidate(port); continue }
-                tap = port
-                tapSource = source
-                CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-                CGEvent.tapEnable(tap: port, enable: true)
-                mtlog("app switcher: \(enabled ? "cursor-following panel" : "Apple’s panel") ready, screen capture \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
-                MainStallWatch.start()
-                return
+        guard !paused.value else { return false }
+        let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
+        let main = gate.value, open = main.sent == 0 ? main.open : self.open
+        switch type {
+        case .keyUp: return heldKeys.remove(key) != nil
+        case .leftMouseUp: defer { heldClick = false }; return heldClick
+        case .flagsChanged:
+            guard !flags.contains(.maskCommand) else { return false }
+            if open { send(event, leaves: false) } else { observe(type, event) }
+        case .leftMouseDown:
+            let point = event.location
+            heldClick = open && InputHub.shared.ask(0.1) { self.click(at: point) }
+            if !open { observe(type, event) }
+            return heldClick
+        case .keyDown:
+            if key == kVK_ANSI_5, flags == [.maskCommand, .maskShift], let copy = event.copy() { InputHub.onMain { self.onScreenshotKey?(copy) } }
+            let opens = key == kVK_Tab && (flags == .maskCommand || flags == [.maskCommand, .maskShift])
+            if open ? flags.contains(.maskCommand) && Self.panelKeys.contains(key) : opens && enabled {
+                heldKeys.insert(key)
+                send(event, leaves: ![kVK_Escape, kVK_Return, kVK_ANSI_KeypadEnter].contains(key))
+                return true
             }
+            heldKeys.remove(key)
+            if open && !flags.contains(.maskCommand) { send(event, leaves: false) }
+            if !open && (opens || key == kVK_Escape) { observe(type, event) }
+        default: break
         }
-        mtlog("app switcher: global shortcut unavailable")
+        return false
+    }
+
+    /// `leaves`: whether the panel is open once the main thread has dealt with it.
+    private func send(_ event: CGEvent, leaves: Bool) {
+        guard let copy = event.copy() else { return }
+        open = leaves
+        gate.with { $0.sent += 1 }
+        InputHub.onMain { [self] in
+            handle(copy)
+            gate.with { $0.sent -= 1 }
+        }
+    }
+
+    /// With Apple's own panel: only watched.
+    private func observe(_ type: CGEventType, _ event: CGEvent) {
+        guard !enabled, Feature.on("nativeSwitchFollows"), let copy = event.copy() else { return }
+        InputHub.onMain { self.nativeSelection.observe(type, copy) }
     }
 
     @objc private func activated(_ notification: Notification) {
@@ -338,8 +341,6 @@ final class CursorAppSwitcher: NSObject {
     @objc private func sessionEnded() {
         focusRequest = UUID()
         nativeSelection.reset()
-        swallowedKeys.removeAll()
-        swallowedClick = false
         dismiss()
     }
 
@@ -682,46 +683,38 @@ final class CursorAppSwitcher: NSObject {
         scheduleRender()
         return true
     }
-    private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    private func click(at point: CGPoint) -> (() -> Void)? {
+        guard session != nil else { return nil }
+        if !engaged { dismiss(); return nil }   // no panel was ever shown: the click is just a click
+        if let i=groupHit(point) { return { self.chooseWindow(i) } }
+        if overLoadingSheet(point) { return {} }
+        guard let index = tile(at: point) else { dismiss(); return nil }
+        return {
+            self.session?.selection.index = index
+            self.commit(at: point, clicked: true)
+        }
+    }
+
+    /// The events `filter` has sent on: ⌘ let go, ⌘Tab, and the keys of the open panel.
+    private func handle(_ event: CGEvent) {
+        if event.type == .flagsChanged {
+            if session != nil { commit(at: event.location, clicked: false) }
+            return
+        }
+        guard event.flags.contains(.maskCommand) else { if session != nil { sessionEnded() }; return }  // a missed key-up must never turn plain Q or W into a quit or hide
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
-        if type == .keyUp { return swallowedKeys.remove(key) != nil }
-        if type == .leftMouseUp {
-            defer { swallowedClick = false }
-            return swallowedClick
-        }
-        if session != nil && type == .keyDown && !event.flags.contains(.maskCommand) {
-            sessionEnded()  // a missed key-up must never turn plain Q or W into a quit or hide
-            return false
-        }
-        if type == .flagsChanged {
-            if session != nil && !event.flags.contains(.maskCommand) { commit(at: event.location, clicked: false) }
-            return false
-        }
-        if type == .leftMouseDown {
-            guard session != nil else { return false }
-            if !engaged { dismiss(); return false }   // no panel was ever shown: the click is just a click
-            if let i=groupHit(event.location) { swallowedClick=true; chooseWindow(i); return true }
-            if overLoadingSheet(event.location) { swallowedClick=true; return true }
-            guard let index = tile(at: event.location) else { dismiss(); return false }
-            session?.selection.index = index
-            swallowedClick = true
-            commit(at: event.location, clicked: true)
-            return true
-        }
-        guard type == .keyDown else { return false }
         let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
         let first = session == nil
         if first {
             guard key == kVK_Tab, flags == .maskCommand || flags == [.maskCommand, .maskShift],
-                  open(at: event.location, reversed: flags.contains(.maskShift)) else { return false }
+                  open(at: event.location, reversed: flags.contains(.maskShift)) else { return }
         } else {
-            if [kVK_ANSI_H,kVK_ANSI_Q,kVK_ANSI_W].contains(key), event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
+            if [kVK_ANSI_H,kVK_ANSI_Q,kVK_ANSI_W].contains(key), event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return }
             if (key == kVK_ANSI_W || key == kVK_ANSI_Q), let i=groupHit(event.location) {
                 if event.getIntegerValueField(.keyboardEventAutorepeat)==0 { windowAction(i,quit:key == kVK_ANSI_Q) }
-                swallowedKeys.insert(key)
-                return true
+                return
             }
-            if (key == kVK_ANSI_W || key == kVK_ANSI_Q), overLoadingSheet(event.location) { swallowedKeys.insert(key); return true }
+            if (key == kVK_ANSI_W || key == kVK_ANSI_Q), overLoadingSheet(event.location) { return }
             switch key {
             case kVK_Tab: session?.selection.advance(flags.contains(.maskShift) ? -1 : 1)
             case kVK_LeftArrow, kVK_UpArrow, kVK_ANSI_Grave: session?.selection.advance(-1)
@@ -730,13 +723,11 @@ final class CursorAppSwitcher: NSObject {
             case kVK_Return, kVK_ANSI_KeypadEnter: commit(at: event.location, clicked: false)
             case kVK_ANSI_H, kVK_ANSI_W: performOnSelection(sound: "hide") { $0.hide() }
             case kVK_ANSI_Q: performOnSelection(sound: "quit") { $0.terminate() }
-            default: return false
+            default: return
             }
         }
-        swallowedKeys.insert(key)
         cursorDriven = false
         if !first { engage(); scheduleRender() }
-        return true
     }
 
     private func open(at point: CGPoint, reversed: Bool) -> Bool {
@@ -993,33 +984,6 @@ final class CursorAppSwitcher: NSObject {
         }
     }
 
-    /// While the switcher is open the pointer must not touch the Dock's screen edge: that would reveal the Dock
-    /// on top of it. Hold the pointer a few points in from that edge (never where another display continues).
-    fileprivate func keepPointerOffDockEdge(_ event: CGEvent) {
-        guard session != nil else { return }
-        let point = event.location
-        var count: UInt32 = 0
-        var id = CGDirectDisplayID()
-        guard CGGetDisplaysWithPoint(point, 1, &id, &count) == .success, count > 0,
-              let screen = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id })
-        else { return }
-        let bounds = CGDisplayBounds(id)
-        func hasDisplay(at p: CGPoint) -> Bool {
-            var n: UInt32 = 0; var other = CGDirectDisplayID()
-            return CGGetDisplaysWithPoint(p, 1, &other, &n) == .success && n > 0
-        }
-        let inset: CGFloat = 3
-        var adjusted = point
-        switch NativeDockEdges.edge(for: screen) {
-        case .bottom:
-            if point.y > bounds.maxY - inset, !hasDisplay(at: CGPoint(x: point.x, y: bounds.maxY + 2)) { adjusted.y = bounds.maxY - inset }
-        case .left:
-            if point.x < bounds.minX + inset, !hasDisplay(at: CGPoint(x: bounds.minX - 2, y: point.y)) { adjusted.x = bounds.minX + inset }
-        case .right:
-            if point.x > bounds.maxX - inset, !hasDisplay(at: CGPoint(x: bounds.maxX + 2, y: point.y)) { adjusted.x = bounds.maxX - inset }
-        }
-        if adjusted != point { event.location = adjusted }
-    }
 
     private func scheduleRender() {
         guard session != nil, engaged, !renderQueued else { return }
@@ -1087,11 +1051,13 @@ final class CursorAppSwitcher: NSObject {
             dismiss()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.session == nil, self.focusRequest == request, !app.isTerminated else { return }
+                self.flipping = true
                 self.session = kept
                 self.suppressOpenReveal = true
                 self.render()
                 self.suppressOpenReveal = false
                 self.dismiss(.flip, direct: true)
+                self.flipping = false
             }
         } else {
             dismiss(quickFlip ? .flip : .commit)
@@ -1288,10 +1254,11 @@ final class CursorAppSwitcher: NSObject {
     var testSession: Bool { session != nil }
     var testEngaged: Bool { engaged }
     var testClean: Bool { session == nil && link == nil && listingWork == nil && thumbnails.isEmpty && holdTimer == nil }
-    func testInput(_ type: CGEventType, _ event: CGEvent) -> Bool { handle(type,event) }
+    func testInput(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        defer { RunLoop.main.run(mode: .common, before: Date()) }
+        return filter(type, event)
+    }
     func testPause() { pauseInput() }
-    func testDisable() { if let tap { CGEvent.tapEnable(tap:tap,enable:false) }; checkInput() }
-    func testInvalidate() { if let tap { CFMachPortInvalidate(tap) }; nextRetry = 0; checkInput() }
     func testOpen(_ apps: [NSRunningApplication], on screen: NSScreen) {
         var sel = SwitcherSelection(index: 0, count: apps.count); sel.index = min(1, apps.count - 1)
         session = Session(apps: apps, selection: sel, screen: screen, pointer: CGPoint(x: 0, y: 0))
@@ -1769,6 +1736,37 @@ struct SwitcherDestination<Display> {
 
     func destination(atRelease display: Display?) -> Display {
         clickedDisplay ?? display ?? openingDisplay
+    }
+}
+
+/// While the switcher is open the pointer must not touch the Dock's screen edge: that would reveal the Dock
+/// on top of it. Hold the pointer a few points in from that edge (never where another display continues).
+struct DockFence {
+    let bounds: CGRect, edge: DockEdge
+
+    static func all() -> [DockFence] {
+        NSScreen.screens.compactMap { screen in
+            guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return nil }
+            return DockFence(bounds: CGDisplayBounds(id), edge: NativeDockEdges.edge(for: screen))
+        }
+    }
+
+    static func hold(_ event: CGEvent, _ fences: [DockFence]) {
+        let point = event.location, held = hold(point, fences)
+        if held != point { event.location = held }
+    }
+
+    static func hold(_ point: CGPoint, _ fences: [DockFence]) -> CGPoint {
+        guard let here = fences.first(where: { $0.bounds.contains(point) }) else { return point }
+        func hasDisplay(_ x: CGFloat, _ y: CGFloat) -> Bool { fences.contains { $0.bounds.contains(CGPoint(x: x, y: y)) } }
+        let bounds = here.bounds, inset: CGFloat = 3
+        var held = point
+        switch here.edge {
+        case .bottom: if point.y > bounds.maxY - inset, !hasDisplay(point.x, bounds.maxY + 2) { held.y = bounds.maxY - inset }
+        case .left: if point.x < bounds.minX + inset, !hasDisplay(bounds.minX - 2, point.y) { held.x = bounds.minX + inset }
+        case .right: if point.x > bounds.maxX - inset, !hasDisplay(bounds.maxX + 2, point.y) { held.x = bounds.maxX - inset }
+        }
+        return held
     }
 }
 

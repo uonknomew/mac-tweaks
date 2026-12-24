@@ -81,21 +81,12 @@ func axAttr(_ e: AXUIElement, _ a: String) -> AnyObject? {
 
 final class MissionKeys {
     let sys = AXUIElementCreateSystemWide()
-    var tap: CFMachPort?
 
     func start() {
         AXUIElementSetMessagingTimeout(sys, 0.15)
-        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.otherMouseDown.rawValue) | (1 << CGEventType.otherMouseUp.rawValue)
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, ev, ctx in
-            let mk = Unmanaged<MissionKeys>.fromOpaque(ctx!).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput { if let t = mk.tap { CGEvent.tapEnable(tap: t, enable: true) }; return Unmanaged.passUnretained(ev) }
-            if type != .keyDown { return mk.middle(ev) ? nil : Unmanaged.passUnretained(ev) }
-            return mk.handle(ev) ? nil : Unmanaged.passUnretained(ev)
-        }, userInfo: me) else { mtlog("mission keys: tapCreate failed"); return }
-        tap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
+        InputHub.shared.watch(.session, order: 60, [.keyDown, .otherMouseDown, .otherMouseUp]) { [unowned self] type, event in
+            (type == .keyDown ? handle(event) : middle(event)) ? nil : event
+        }
     }
 
     enum Target: CustomStringConvertible {
@@ -111,42 +102,45 @@ final class MissionKeys {
         }
     }
 
-    private var middleHeld = false
+    private var middleHeld = false          // input thread
     var switcherMiddle: ((CGPoint,Bool)->Bool)?
+    /// Input thread, like `handle`.
     func middle(_ event:CGEvent)->Bool {
         guard event.getIntegerValueField(.mouseEventButtonNumber)==2 else { return false }
         if event.type == .otherMouseUp { defer { middleHeld=false }; return middleHeld }
         middleHeld=false
-        guard Feature.on("hoverQuit") else { return false }
+        guard Feature.on("hoverQuit"), !FrontApp.playing else { return false }
         let mods=event.flags.intersection([.maskCommand,.maskAlternate,.maskShift,.maskControl])
         guard mods.isEmpty || mods == .maskCommand else { return false }
         let quit = mods == .maskCommand
         let p=event.location
-        if switcherMiddle?(p,quit) == true { middleHeld=true; return true }
-        // only the named targets (switcher, Mission Control, Dock): a middle click anywhere else belongs to the app,
-        // where it opens links in new tabs, closes the tab you point at and pans 3D views
-        guard let t=target(at:p) else { return false }
-        middleHeld=true
-        perform(t,quit ? 12:13)
-        return true
+        middleHeld=InputHub.shared.ask(0.06) { [self] in
+            if switcherMiddle?(p,quit) == true { return {} }
+            // only the named targets (switcher, Mission Control, Dock): a middle click anywhere else belongs to the app,
+            // where it opens links in new tabs, closes the tab you point at and pans 3D views
+            guard let t=target(at:p) else { return nil }
+            return { self.perform(t,quit ? 12:13) }
+        }
+        return middleHeld
     }
 
     func handle(_ ev: CGEvent) -> Bool {
-        if ChatFileMove.shared.handle(ev) { return true }
-        if ev.getIntegerValueField(.keyboardEventKeycode)==49,
-           ev.flags.intersection([.maskCommand,.maskShift,.maskAlternate,.maskControl]) == .maskCommand,
-           ev.getIntegerValueField(.keyboardEventAutorepeat)==0 {
-            NativeSearchCenter.shared.opened()
+        guard ev.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]) == .maskCommand,
+              ev.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return false }
+        let code = ev.getIntegerValueField(.keyboardEventKeycode), p = ev.location
+        switch code {
+        case 7, 8, 9: return ChatFileMove.shared.handle(ev)                  // X, C, V
+        case 49:                                                             // Space
+            InputHub.onMain { NativeSearchCenter.shared.opened() }
             return false
+        case 12, 13:                                                         // Q, W
+            guard Feature.on("hoverQuit"), !FrontApp.playing else { return false }
+            return InputHub.shared.ask(0.06) { [self] in
+                guard let t = target(at: p) else { return nil }
+                return { self.perform(t, code) }
+            }
+        default: return false
         }
-        guard Feature.on("hoverQuit") else { return false }
-        let code = ev.getIntegerValueField(.keyboardEventKeycode)
-        guard code == 13 || code == 12 else { return false }                 // W, Q
-        let f = ev.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-        guard f == .maskCommand, ev.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return false }
-        guard let t = target(at: ev.location) else { return false }
-        perform(t,code)
-        return true
     }
     private func perform(_ t:Target,_ code:Int64) {
         mtlog("hover keys: \(code == 13 ? "⌘W" : "⌘Q") → \(t)")
@@ -273,9 +267,9 @@ final class DockWatch {
 // 127.0.0.1:47821/phases, so the Spicetify row swipe acts only on a real release. POST /tick = a trackpad haptic.
 // Answers only requests from Spotify's own page (Origin https://xpui.app.spotify.com); everything else gets 403.
 final class ScrollPhases {
-    var tap: CFMachPort?
     var listener: NWListener?
-    var clients: [NWConnection] = []
+    var clients: [NWConnection] = [] { didSet { heard.value = !clients.isEmpty } }
+    private let heard = Shared(false)
     var spotifyPids: [pid_t: Bool] = [:]
     var lastPhase: Int64 = 0
     let beat = SpotifyBeat()
@@ -283,18 +277,14 @@ final class ScrollPhases {
 
     func start() {
         startServer()
-        let mask: CGEventMask = 1 << CGEventType.scrollWheel.rawValue
-        let me = Unmanaged.passUnretained(self).toOpaque()
         // an active (pass-through) tap: covered by Accessibility, unlike a listen-only tap (Input Monitoring)
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, ev, ctx in
-            let sp = Unmanaged<ScrollPhases>.fromOpaque(ctx!).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput { if let t = sp.tap { CGEvent.tapEnable(tap: t, enable: true) }; return Unmanaged.passUnretained(ev) }
-            sp.handle(ev)
-            return Unmanaged.passUnretained(ev)
-        }, userInfo: me) else { mtlog("phases: tapCreate failed"); return }
-        tap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
+        _ = InputTap("scroll", at: .cgSessionEventTap, place: .tailAppendEventTap, mask: InputTap.mask([.scrollWheel])) { [unowned self] _, ev in
+            let phase = ev.getIntegerValueField(.scrollWheelEventScrollPhase)
+            guard phase != 0, phase != 2, heard.value, Feature.on("spotifyBridge") else { return ev }   // only phase changes, never the "changed" stream
+            let pid = pid_t(ev.getIntegerValueField(.eventTargetUnixProcessID)), p = ev.location
+            InputHub.onMain { self.handle(phase, pid, p) }
+            return ev
+        }
     }
 
     func isSpotify(_ pid: pid_t) -> Bool {
@@ -305,15 +295,11 @@ final class ScrollPhases {
         return v
     }
 
-    func handle(_ ev: CGEvent) {
-        guard Feature.on("spotifyBridge") else { return }
-        if clients.isEmpty { return }
-        let ph = ev.getIntegerValueField(.scrollWheelEventScrollPhase)
-        guard ph != 0, ph != 2, ph != lastPhase else { return }   // only phase changes, never the "changed" stream
+    func handle(_ ph: Int64, _ target: pid_t, _ point: CGPoint) {
+        guard ph != lastPhase else { return }
         // a lift must always reach the page that saw the fingers go down, so only filter the starts
         if (ph == 1 || ph == 128) {
-            var pid = pid_t(ev.getIntegerValueField(.eventTargetUnixProcessID))
-            if pid == 0 { pid = ownerUnder(ev.location) }
+            let pid = target == 0 ? ownerUnder(point) : target
             if !isSpotify(pid) { lastPhase = 0; return }
         }
         if (ph == 4 || ph == 8) && lastPhase == 0 { return }
@@ -513,8 +499,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         termination.setEventHandler { NSApp.terminate(nil) }
         termination.resume()
         terminationSignal = termination
+        FrontApp.start()
         microphone.start()
-        appSwitcher.onKeyDown = { [weak self] event in self?.screenshotPlacement.observeShortcut(event) }
+        appSwitcher.onScreenshotKey = { [weak self] event in self?.screenshotPlacement.observeShortcut(event) }
         missionKeys.switcherMiddle = { [weak self] p,q in self?.appSwitcher.middleAt(p,quit:q) ?? false }
         appSwitcher.start()
         launcher.start()
@@ -532,6 +519,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #if PERSONAL
         startPersonal()   // tweaks for one particular Mac, kept out of the public source (Personal/)
         #endif
+        InputHub.shared.open()
         if let name = UserDefaults.standard.string(forKey: "reopenSettings") {
             UserDefaults.standard.removeObject(forKey: "reopenSettings")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.settings.show(page: SettingsPage.allCases.first { String(describing: $0) == name } ?? .general) }

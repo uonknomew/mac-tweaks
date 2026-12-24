@@ -225,15 +225,14 @@ enum Log {
     }
 }
 
-// MARK: - the background agent
+// MARK: - the background agent (`rec` and `onMove` belong to the input thread, the rest to the main one)
 final class GestureAgent {
     static let shared = GestureAgent()
     var cfg = GestureConfig.load()
     var rec = Recognizer()
     var onMove: ((Double, Double) -> Void)?   // mouse4 zoom/rotate (sidechord.swift)
-    var tap: CFMachPort?
+    private let on = Shared(true)
     private var frozen = false
-    private var watchdog: Timer?
     var dryRun = false                       // test harness: record effects instead of doing them
     var recorded: [String] = []
     var testFront: String? = nil
@@ -246,53 +245,39 @@ final class GestureAgent {
             guard let self else { return }
             self.cfg = GestureConfig.load(); self.apply(); Log.write("config reloaded")
         }
-        waitForTrust()
-        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.heartbeat() }
+        InputHub.shared.watch(.device, order: 30, [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { [unowned self] type, e in handle(type, e) }
     }
-    private func apply() { cfg.triggerKey = 30; rec.triggerKey = 30; rec.threshold = cfg.threshold }   // front side button sends ⌘]
-    func cancel() { effects(rec.forceRelease(), rec) }   // the press turned into the side-button chord
-
-    private func waitForTrust() {
-        if AXIsProcessTrusted() { makeTap(); return }
-        Log.write("waiting for Accessibility permission (System Settings > Privacy & Security > Accessibility > Mac Tweaks)")
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
-            if AXIsProcessTrusted() { t.invalidate(); Log.write("Accessibility granted"); self?.makeTap() }
-        }
+    private func apply() {
+        cfg.triggerKey = 30                                       // front side button sends ⌘]
+        on.value = cfg.enabled
+        let threshold = cfg.threshold
+        InputHub.shared.perform { [self] in rec.triggerKey = 30; rec.threshold = threshold }
     }
-
-    private func makeTap() {
-        let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
-                                callback: { _, type, e, _ in GestureAgent.shared.handle(type, e) }, userInfo: nil)
-        guard let tap else { Log.write("tapCreate FAILED"); return }
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        Log.write("tap enabled=\(CGEvent.tapIsEnabled(tap: tap)) trigger key \(cfg.triggerKey)")
+    func cancel() { send(rec.forceRelease()) }   // the press turned into the side-button chord
+    private func send(_ outs: [Recognizer.Out]) {
+        guard !outs.isEmpty else { return }
+        let r = rec
+        if outs.contains(.freeze) { watch() }
+        DispatchQueue.main.async { self.effects(outs, r) }
     }
 
-    /// The tap callback: a few comparisons, never any UI or file work (that hops to the next run-loop turn).
-    func handle(_ type: CGEventType, _ e: CGEvent) -> Unmanaged<CGEvent>? {
+    /// Input thread: a few comparisons, never any UI or file work (that goes to the main thread).
+    func handle(_ type: CGEventType, _ e: CGEvent) -> CGEvent? {
         switch type {
-        case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            DispatchQueue.main.async { Log.write("tap was disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")), re-enabled") }
-            return Unmanaged.passUnretained(e)
         case .keyDown, .keyUp:
-            guard cfg.enabled else { break }
+            guard on.value else { break }
             let code = UInt16(e.getIntegerValueField(.keyboardEventKeycode))
             guard code == rec.triggerKey else { break }
             let (swallow, outs) = rec.key(code: code, down: type == .keyDown,
                                           repeat: e.getIntegerValueField(.keyboardEventAutorepeat) != 0, at: CFAbsoluteTimeGetCurrent())
-            if !outs.isEmpty { let r = rec; DispatchQueue.main.async { self.effects(outs, r) } }
-            return swallow ? nil : Unmanaged.passUnretained(e)
+            send(outs)
+            return swallow ? nil : e
         default:
             onMove?(Double(e.getIntegerValueField(.mouseEventDeltaX)), Double(e.getIntegerValueField(.mouseEventDeltaY)))
             guard rec.held else { break }
-            let outs = rec.move(dx: Double(e.getIntegerValueField(.mouseEventDeltaX)), dy: Double(e.getIntegerValueField(.mouseEventDeltaY)))
-            if !outs.isEmpty { let r = rec; DispatchQueue.main.async { self.effects(outs, r) } }
+            send(rec.move(dx: Double(e.getIntegerValueField(.mouseEventDeltaX)), dy: Double(e.getIntegerValueField(.mouseEventDeltaY))))
         }
-        return Unmanaged.passUnretained(e)
+        return e
     }
 
     private func effects(_ outs: [Recognizer.Out], _ r: Recognizer) {
@@ -307,10 +292,8 @@ final class GestureAgent {
             switch o {
             case .freeze:
                 if cfg.freezeCursor { CGAssociateMouseAndMouseCursorPosition(0); frozen = true }
-                startWatchdog()
             case .unfreeze:
                 if frozen { CGAssociateMouseAndMouseCursorPosition(1); frozen = false }
-                watchdog?.invalidate()
             case .fire(let d):
                 let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                 let p = cfg.profile(for: front)
@@ -324,24 +307,18 @@ final class GestureAgent {
     /// If the key-up is lost, never leave the pointer frozen. The HID key state is trusted only once it has been
     /// seen DOWN during this hold (swallowed keys may not update it); otherwise a hold ends after 6 s at most.
     private var sawKeyDownState = false
-    private func startWatchdog() {
-        watchdog?.invalidate(); sawKeyDownState = false
-        watchdog = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            guard self.rec.held else { self.watchdog?.invalidate(); return }
-            let since = CFAbsoluteTimeGetCurrent() - self.rec.downAt
-            let isDown = CGEventSource.keyState(.hidSystemState, key: self.rec.triggerKey)
-            if isDown { self.sawKeyDownState = true }
-            if (self.sawKeyDownState && !isDown && since > 0.4) || since > 6 {
-                let outs = self.rec.forceRelease(); self.effects(outs, self.rec)
-                Log.write("watchdog released the gesture (key state up, \(Int(since * 1000)) ms)")
-            }
+    private func watch(first: Bool = true) {
+        if first { sawKeyDownState = false }
+        let press = rec.downAt
+        InputHub.shared.perform(after: 0.25) { [self] in
+            guard rec.held, rec.downAt == press else { return }
+            let since = CFAbsoluteTimeGetCurrent() - press
+            let isDown = CGEventSource.keyState(.hidSystemState, key: rec.triggerKey)
+            if isDown { sawKeyDownState = true }
+            guard (sawKeyDownState && !isDown && since > 0.4) || since > 6 else { return watch(first: false) }
+            send(rec.forceRelease())
+            DispatchQueue.main.async { Log.write("watchdog released the gesture (key state up, \(Int(since * 1000)) ms)") }
         }
-    }
-
-    private func heartbeat() {
-        guard let tap else { return }
-        if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true); Log.write("heartbeat: tap was off, re-enabled") }
     }
 
     static func runIfAsked() {

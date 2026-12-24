@@ -5,8 +5,8 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+/// Everything here runs on the input thread (inputhub.swift).
 final class SideChord {
-    private var tap: CFMachPort?
     private var pending: CGEvent?
     private var chorded: Set<Int64> = []
     private static let marker: Int64 = 0x0D155EA
@@ -31,15 +31,7 @@ final class SideChord {
     func start() {
         gestures.onMove = { [weak self] x, y in self?.moved(x, y) }
         gestures.start()
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue)
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, e, ctx in
-            let me = Unmanaged<SideChord>.fromOpaque(ctx!).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput { if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }; return Unmanaged.passUnretained(e) }
-            return me.swallow(type, e) ? nil : Unmanaged.passUnretained(e)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { mtlog("side chord: tapCreate failed"); return }
-        tap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
+        InputHub.shared.watch(.session, order: 10, [.keyDown, .keyUp]) { [unowned self] type, e in swallow(type, e) ? nil : e }
         mtlog("side chord: ready")
     }
 
@@ -82,7 +74,6 @@ final class SideChord {
     private enum Axis { case zoom, rotate }
     private var axis: Axis?
     private var downAt = 0.0, travelX = 0.0, travelY = 0.0
-    private var watchdog: Timer?
     private var moves = 0, sent = 0.0   // for the log line
     private var began = false, carry = 0.0, lastSent = 0.0
     var freeze: (Bool) -> Void = { CGAssociateMouseAndMouseCursorPosition($0 ? 0 : 1) }
@@ -121,15 +112,15 @@ final class SideChord {
     }
     private func endZoom() {
         if let a = axis { flushGesture(); gesture(a == .zoom ? 8 : 5, 0, 4); freeze(false) }
-        axis = nil; watchdog?.invalidate()
+        axis = nil
     }
     /// a lost key-up must never leave the pointer frozen
     private func watch() {
-        watchdog?.invalidate()
-        watchdog = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] t in
-            guard let self, self.pending != nil else { t.invalidate(); return }
-            let since = CFAbsoluteTimeGetCurrent() - self.downAt
-            if since > 15 || (since > 0.5 && self.axis != nil && !CGEventSource.keyState(.hidSystemState, key: 33)) { self.pending = nil; self.endZoom() }
+        let press = downAt
+        InputHub.shared.perform(after: 0.25) { [weak self] in
+            guard let self, pending != nil, downAt == press else { return }
+            let since = CFAbsoluteTimeGetCurrent() - downAt
+            if since > 15 || (since > 0.5 && axis != nil && !CGEventSource.keyState(.hidSystemState, key: 33)) { pending = nil; endZoom() } else { watch() }
         }
     }
 

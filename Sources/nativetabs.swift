@@ -61,52 +61,39 @@ final class NativeTabs: NSObject {
 
     private var lastClose: CloseBatch?
     private var transitioning = false
-    private var gestureTap: CFMachPort?
-    private var keys: CFMachPort?
-    private var overview: Overview?
+    private var overview: Overview? { didSet { showing.value = overview != nil } }
+    private let showing = Shared(false)
     private var snapshotTime: TimeInterval = 0
     private var sweep = TabSweep<AXUIElement>()
     private var markers: [AXUIElement: NSPanel] = [:]
     private var monitor: Any?
     private var maintenance: Timer?
-    private var pinch: CGFloat = 0
-    private var lastPinch: TimeInterval = 0
     private enum OverviewGesture {
         case pass
         case enterFinder
         case exit(AXUIElement)
     }
+    // the pinch in progress (input thread)
+    private var pinch: CGFloat = 0
+    private var lastPinch: TimeInterval = 0
     private var gestureMode: OverviewGesture = .pass
-    private var gesturePID: pid_t?
+    private var gesturePID: pid_t = 0
     private var gestureTriggered = false
     private var gestureEnded = false
     private let allowed: Set<String> = ["com.apple.Safari", "com.apple.finder"]
 
     func start() {
-        let types: [CGEventType] = [.keyDown, .otherMouseDown, .leftMouseDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
-        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                         eventsOfInterest: mask, callback: { _, type, event, context in
-            guard let context else { return Unmanaged.passUnretained(event) }
-            let owner = Unmanaged<NativeTabs>.fromOpaque(context).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                owner.clear()
-                if let port = owner.keys { CGEvent.tapEnable(tap: port, enable: true) }
-                return Unmanaged.passUnretained(event)
-            }
-            return owner.handle(type, event) ? nil : Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            mtlog("native tabs: keyboard and mouse hook unavailable")
-            return
+        InputHub.shared.watch(.session, order: 50, [.keyDown, .otherMouseDown, .leftMouseDown]) { [unowned self] type, event in
+            filter(type, event) ? nil : event
         }
-        keys = tap
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .flagsChanged, .scrollWheel]) { [weak self] event in
-            self?.updateSweep(flags: event.modifierFlags, immediate: event.type == .flagsChanged)
+        InputHub.shared.watch(.session, order: 40, [Self.gestureEvent, Self.magnifyEvent]) { [unowned self] _, event in
+            magnify(event) ? nil : event
         }
-        installGestureTap()
+        InputHub.shared.afterGap { [weak self] in self?.clear() }
+        watchPointer()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(clear),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(watchPointer),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         let timer = Timer(timeInterval: 0.14, repeats: true) { [weak self] _ in
             guard let self, self.overview != nil else { return }
@@ -117,48 +104,74 @@ final class NativeTabs: NSObject {
         mtlog("native tabs: overview-only range selection and Finder gesture hooks ready")
     }
 
-    private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    /// Only while Safari or Finder is in front: every pointer move costs the main thread a turn, 8000 a second with a
+    /// gaming mouse.
+    @objc private func watchPointer() {
+        let wanted = currentApp != nil
+        guard wanted != (monitor != nil) else { return }
+        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil; return }
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .flagsChanged, .scrollWheel]) { [weak self] event in
+            self?.updateSweep(flags: event.modifierFlags, immediate: event.type == .flagsChanged)
+        }
+    }
+
+    /// Input thread: true = swallow. Only what could mean an open tab overview is put to the main thread.
+    private func filter(_ type: CGEventType, _ event: CGEvent) -> Bool {
         guard Feature.on("nativeTabs") else { return false }
+        let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
+        let front = FrontApp.bundle, candidate = allowed.contains(front), point = event.location
         if type == .leftMouseDown {
-            let modifiers = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-            if modifiers == .maskShift, let app = currentApp,
-               let view = refreshOverview(app), let tile = view.tile(at: event.location) {
-                sweep.hover(tile.element, ordered: view.tiles.map(\.element))
-                paint(view)
-                return true
-            }
-            clear()
+            if candidate, flags == .maskShift { return InputHub.shared.ask(0.08) { self.select(at: point) } }
+            if showing.value { InputHub.onMain { self.clear() } }
             return false
         }
-
-        let mouse = type == .otherMouseDown
-        if mouse {
-            guard event.getIntegerValueField(.mouseEventButtonNumber) == 2, event.flags.intersection([.maskCommand,.maskAlternate,.maskShift,.maskControl]).isEmpty else { return false }
+        guard candidate else { return false }
+        if type == .otherMouseDown {
+            guard event.getIntegerValueField(.mouseEventButtonNumber) == 2, flags.isEmpty else { return false }
         } else {
-            let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            if key == kVK_Escape {
-                guard !sweep.selected.isEmpty, let app = currentApp, refreshOverview(app) != nil else { return false }
-                clear()
-                return true
+            switch Int(event.getIntegerValueField(.keyboardEventKeycode)) {
+            case kVK_Escape: guard showing.value else { return false }
+            case kVK_ANSI_Backslash: guard flags == [.maskCommand, .maskShift], front == "com.apple.finder" else { return false }
+            case kVK_ANSI_Z: guard flags == [.maskCommand, .maskShift], front == "com.apple.Safari" else { return false }
+            case kVK_ANSI_Y: guard flags == .maskCommand, front == "com.apple.Safari" else { return false }
+            case kVK_ANSI_W: guard flags == .maskCommand else { return false }
+            default: return false
             }
-            let flags = event.flags.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl])
-            if key == kVK_ANSI_Backslash && flags == [.maskCommand, .maskShift],
-               let app = currentApp, app.bundleIdentifier == "com.apple.finder" {
-                return toggleFinderOverview(app, exit: nativeOverview(app) != nil)
+        }
+        guard let copy = event.copy() else { return false }
+        return InputHub.shared.ask(0.08, finish: 0.4) { self.handle(type, copy) }
+    }
+
+    private func select(at point: CGPoint) -> (() -> Void)? {
+        guard let app = currentApp, let view = refreshOverview(app), let tile = view.tile(at: point) else { clear(); return nil }
+        return { [self] in
+            sweep.hover(tile.element, ordered: view.tiles.map(\.element))
+            paint(view)
+        }
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent) -> (() -> Void)? {
+        let mouse = type == .otherMouseDown
+        if !mouse {
+            switch Int(event.getIntegerValueField(.keyboardEventKeycode)) {
+            case kVK_Escape:
+                guard !sweep.selected.isEmpty, let app = currentApp, refreshOverview(app) != nil else { return nil }
+                return { self.clear() }
+            case kVK_ANSI_Backslash:
+                guard let app = currentApp else { return nil }
+                let exit = nativeOverview(app) != nil
+                guard let item = finderOverviewItem(app, exit: exit) else { return nil }
+                return { self.toggleFinderOverview(item, exit: exit) }
+            case kVK_ANSI_Z: return tabHistory(undo: true)
+            case kVK_ANSI_Y: return tabHistory(undo: false)
+            default: break
             }
-            if key == kVK_ANSI_Z && flags == [.maskCommand, .maskShift] {
-                return tabHistory(undo: true)
-            }
-            if key == kVK_ANSI_Y && flags == .maskCommand {
-                return tabHistory(undo: false)
-            }
-            guard key == kVK_ANSI_W && flags == .maskCommand else { return false }
         }
 
-        guard let app = currentApp, let view = refreshOverview(app) else { return false }
+        guard let app = currentApp, let view = refreshOverview(app) else { return nil }
         let point = mouse ? event.location : (CGEvent(source: nil)?.location ?? event.location)
         let safari = app.bundleIdentifier == "com.apple.Safari"
-        if !mouse && safari && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
+        if !mouse && safari && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return {} }
         let hovered = safari ? safariHit(view, point, app) : view.tile(at:point)
         let targets: [AXUIElement]
         if !mouse, !sweep.selected.isEmpty, !safari || hovered.map({sweep.selected.contains($0.element)}) == true {
@@ -166,12 +179,11 @@ final class NativeTabs: NSObject {
         } else if let hovered {
             targets = [hovered.element]
         } else {
-            return safari && (!mouse || view.viewport.contains(point))
+            return safari && (!mouse || view.viewport.contains(point)) ? {} : nil
         }
 
-        if transitioning { return true }
-        closeTiles(targets, in: view, app: app)
-        return true
+        if transitioning { return {} }
+        return { self.closeTiles(targets, in: view, app: app) }
     }
 
     private func safariHit(_ view:Overview,_ point:CGPoint,_ app:NSRunningApplication) -> Tile? {
@@ -223,20 +235,24 @@ final class NativeTabs: NSObject {
         DispatchQueue.main.async { next(0) }
     }
 
-    private func tabHistory(undo: Bool) -> Bool {
+    private func tabHistory(undo: Bool) -> (() -> Void)? {
         guard !transitioning, let app = currentApp, app.bundleIdentifier == "com.apple.Safari",
-              let view = refreshOverview(app), var batch = lastClose, batch.window == view.window else { return false }
+              let view = refreshOverview(app), let batch = lastClose, batch.window == view.window else { return nil }
 
         if !undo {
-            guard !batch.restored.isEmpty, view.tiles.count == batch.opened else { return false }
+            guard !batch.restored.isEmpty, view.tiles.count == batch.opened else { return nil }
             let restored = view.tiles.reversed().map(\.element).filter(batch.restored.contains)
-            guard restored.count == batch.closed else { return false }
-            closeTiles(restored, in: view, app: app)
-            return true
+            guard restored.count == batch.closed else { return nil }
+            return { self.closeTiles(restored, in: view, app: app) }
         }
 
         guard batch.restored.isEmpty, view.tiles.count == batch.opened - batch.closed,
-              let first = safariUndoMenu(app) else { return false }
+              let first = safariUndoMenu(app) else { return nil }
+        return { self.reopenTabs(batch, first, in: view, app: app) }
+    }
+
+    private func reopenTabs(_ closed: CloseBatch, _ first: AXUIElement, in view: Overview, app: NSRunningApplication) {
+        var batch = closed
         transitioning = true
         clear()
         let before = Set(view.tiles.map(\.element))
@@ -275,7 +291,6 @@ final class NativeTabs: NSObject {
             }
         }
         reopen(first, previousCount: view.tiles.count)
-        return true
     }
 
     private func safariUndoMenu(_ app: NSRunningApplication) -> AXUIElement? {
@@ -453,63 +468,50 @@ final class NativeTabs: NSObject {
         (axAttr(element, kAXChildrenAttribute) as? [AXUIElement]) ?? []
     }
 
-    private func installGestureTap() {
-        let mask = (CGEventMask(1) << NSEvent.EventType.gesture.rawValue)
-                 | (CGEventMask(1) << NSEvent.EventType.magnify.rawValue)
-        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                                          options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, context in
-            guard let context else { return Unmanaged.passUnretained(event) }
-            let owner = Unmanaged<NativeTabs>.fromOpaque(context).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let port = owner.gestureTap { CGEvent.tapEnable(tap: port, enable: true) }
-            } else if Feature.on("nativeTabs"), let gesture = NSEvent(cgEvent: event), gesture.type == .magnify {
-                if owner.magnify(gesture) { return nil }
-            }
-            return Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            mtlog("native tabs: Finder magnification event tap unavailable")
-            return
-        }
-        gestureTap = port
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        mtlog("native tabs: Finder magnification event tap ready")
-    }
+    // a trackpad gesture as it leaves the driver: its kind (8 = pinch), its phase and how far it went
+    private static let gestureEvent = CGEventType(rawValue: 29)!, magnifyEvent = CGEventType(rawValue: 30)!
+    private static let gestureKind = CGEventField(rawValue: 110)!, gesturePhase = CGEventField(rawValue: 132)!, gestureAmount = CGEventField(rawValue: 113)!
 
-    private func magnify(_ event: NSEvent) -> Bool {
-        guard let app = currentApp else { return false }
+    /// Input thread: only the first event of a pinch asks the main thread whether there is an overview to close or open.
+    private func magnify(_ event: CGEvent) -> Bool {
+        guard event.getIntegerValueField(Self.gestureKind) == 8, Feature.on("nativeTabs") else { return false }
+        let front = FrontApp.bundle, pid = FrontApp.pid
+        guard allowed.contains(front) else { return false }
+        let phase = event.getIntegerValueField(Self.gesturePhase)       // 1 began, 2 changed, 4 ended, 8 cancelled
+        let amount = CGFloat(event.getDoubleValueField(Self.gestureAmount))
         let now = ProcessInfo.processInfo.systemUptime
         let timedOut = now - lastPinch > 0.36
-        let isNewGesture = timedOut || gesturePID != app.processIdentifier ||
-                           (event.phase.contains(.began) && (!gestureTriggered || gestureEnded))
+        let isNewGesture = timedOut || gesturePID != pid || (phase & 1 != 0 && (!gestureTriggered || gestureEnded))
         lastPinch = now
         if isNewGesture {
-            gesturePID = app.processIdentifier
+            gesturePID = pid
             pinch = 0
             gestureTriggered = false
             gestureEnded = false
-            if let view = nativeOverview(app) {
-                gestureMode = .exit(view.window)
-            } else {
-                gestureMode = app.bundleIdentifier == "com.apple.finder" ? .enterFinder : .pass
+            let found = Shared(OverviewGesture.pass)
+            let meant = InputHub.shared.ask(0.06) { [self] in
+                guard let app = currentApp, app.processIdentifier == pid else { return nil }
+                if let view = nativeOverview(app) { found.value = .exit(view.window) }
+                else if app.bundleIdentifier == "com.apple.finder" { found.value = .enterFinder }
+                else { return nil }
+                return {}
             }
+            gestureMode = meant ? found.value : .pass
         }
-        defer {
-            if event.phase.contains(.ended) || event.phase.contains(.cancelled) { gestureEnded = true }
-        }
+        defer { if phase & 12 != 0 { gestureEnded = true } }
 
         switch gestureMode {
         case .pass:
             return false
-        case .enterFinder where !gestureTriggered && pinch == 0 && event.magnification >= 0:
+        case .enterFinder where !gestureTriggered && pinch == 0 && amount >= 0:
             return false
         default:
             break
         }
         if gestureTriggered { return true }
-        if event.phase.contains(.cancelled) { return true }
+        if phase & 8 != 0 { return true }
 
-        pinch += event.magnification
+        pinch += amount
         let opening: Bool
         switch gestureMode {
         case .enterFinder: opening = true
@@ -520,15 +522,15 @@ final class NativeTabs: NSObject {
         gestureTriggered = true
         let mode = gestureMode
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.currentApp?.processIdentifier == app.processIdentifier else { return }
+            guard let self, let app = self.currentApp, app.processIdentifier == pid else { return }
             switch mode {
             case .enterFinder:
-                if self.nativeOverview(app) == nil { _ = self.toggleFinderOverview(app, exit: false) }
+                if self.nativeOverview(app) == nil, let item = self.finderOverviewItem(app, exit: false) { self.toggleFinderOverview(item, exit: false) }
             case .exit(let window):
                 guard self.nativeOverview(app)?.window == window else { return }
                 self.clear()
                 if app.bundleIdentifier == "com.apple.finder" {
-                    _ = self.toggleFinderOverview(app, exit: true)
+                    if let item = self.finderOverviewItem(app, exit: true) { self.toggleFinderOverview(item, exit: true) }
                 } else {
                     _ = self.pressSafariOverviewButton(app, window: window)
                 }
@@ -540,12 +542,14 @@ final class NativeTabs: NSObject {
         return true
     }
 
-    private func toggleFinderOverview(_ app: NSRunningApplication, exit: Bool) -> Bool {
+    private func finderOverviewItem(_ app: NSRunningApplication, exit: Bool) -> AXUIElement? {
         let titles = Set(exit ? ["Exit Tab Overview"] + Self.localized("nativeTabsExitTitles") : ["Show All Tabs"] + Self.localized("nativeTabsShowTitles"))
-        guard let item = menuItem(of: app.processIdentifier, titles: titles, menus: Set(["View"] + Self.localized("nativeTabsViewMenu"))),
-              AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { return false }
+        return menuItem(of: app.processIdentifier, titles: titles, menus: Set(["View"] + Self.localized("nativeTabsViewMenu")))
+    }
+
+    private func toggleFinderOverview(_ item: AXUIElement, exit: Bool) {
+        guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { return }
         mtlog("native tabs: \(exit ? "closed" : "opened") Finder’s tab overview")
-        return true
     }
 
     private func menuItem(of pid: pid_t, titles: Set<String>, menus: Set<String>) -> AXUIElement? {

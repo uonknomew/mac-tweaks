@@ -58,21 +58,29 @@ final class WindowMotion {
     private var flights: [CGWindowID: Flight] = [:]          // motion queue only
 
     /// where each window was before Mac Tweaks placed it, and where it placed it (main thread only)
-    private var memory: [CGWindowID: (restore: CGRect, placed: CGRect)] = [:]
+    private var memory: [CGWindowID: (restore: CGRect, placed: CGRect)] = [:] { didSet { remembers.value = !memory.isEmpty } }
+    private let remembers = Shared(false)
     private var maximized: Set<CGWindowID> = []               // windows whose last action was maximize (main thread only)
-    private var bindings: [UInt64: SnapAction] = [:]          // (keyCode << 32 | modifier flags) → action
+    private let bindings = Shared<[UInt64: SnapAction]>([:])  // (keyCode << 32 | modifier flags) → action
     private var bindingsStamp = ""
-    private var keyTap: CFMachPort?
-    private var mouseTap: CFMachPort?
-    private var dragChecked = false
+    private var dragChecked = false                           // input thread
 
     // MARK: start
 
     func start() {
         reloadBindings()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.reloadBindings() }
-        installKeyTap()
-        installMouseTap()
+        InputHub.shared.watch(.session, order: 20, [.keyDown]) { [unowned self] _, event in handleKey(event) ? nil : event }
+        InputHub.shared.watch(.session, order: 80, [.leftMouseDown, .leftMouseDragged]) { [unowned self] type, event in
+            if type == .leftMouseDown { dragChecked = false }
+            else if !dragChecked, remembers.value, enabled {
+                dragChecked = true
+                let p = event.location
+                // let the drag move the window a little first, then look
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.checkUnsnap(cursor: p) }
+            }
+            return event
+        }
     }
 
     /// Rectangle Pro keeps each shortcut as { keyCode, modifierFlags } under the action's name.
@@ -87,7 +95,7 @@ final class WindowMotion {
         }
         let stamp = map.map { "\($0.value.rawValue)=\($0.key)" }.sorted().joined(separator: ",")
         if stamp != bindingsStamp {
-            bindingsStamp = stamp; bindings = map
+            bindingsStamp = stamp; bindings.value = map
             mtlog("window motion: shortcuts from Rectangle Pro: \(map.values.map(\.rawValue).sorted().joined(separator: ", "))")
         }
         let names = map.values.map(\.rawValue).sorted()
@@ -97,29 +105,11 @@ final class WindowMotion {
     // shift | control | option | command, the same bits in NSEvent.ModifierFlags and CGEventFlags
     private static let modMask: UInt64 = 0x1E0000
 
-    private func installKeyTap() {
-        let mask: CGEventMask = 1 << CGEventType.keyDown.rawValue
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, ev, ctx in
-            let wm = Unmanaged<WindowMotion>.fromOpaque(ctx!).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                mtlog("window motion: key tap re-enabled after \(type == .tapDisabledByTimeout ? "timeout" : "user input")")
-                if let t = wm.keyTap { CGEvent.tapEnable(tap: t, enable: true) }
-                return Unmanaged.passUnretained(ev)
-            }
-            return wm.handleKey(ev) ? nil : Unmanaged.passUnretained(ev)
-        }, userInfo: me) else { mtlog("window motion: key tapCreate failed"); status = "needs Accessibility"; return }
-        keyTap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
-    }
-
-    /// true = swallowed. Kept to a dictionary lookup: the work happens on the next run-loop turn.
+    /// Input thread: true = swallowed. A dictionary lookup; the work happens on the main thread.
     private func handleKey(_ ev: CGEvent) -> Bool {
-        guard enabled, !bindings.isEmpty else { return false }
         let code = UInt64(ev.getIntegerValueField(.keyboardEventKeycode))
         let flags = ev.flags.rawValue & Self.modMask
-        guard let action = bindings[code << 32 | flags] else { return false }
+        guard let action = bindings.with({ $0[code << 32 | flags] }), enabled else { return false }
         if ev.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return true }
         DispatchQueue.main.async { [weak self] in self?.perform(action) }
         return true
@@ -239,26 +229,6 @@ final class WindowMotion {
     }
 
     // MARK: unsnap on drag
-
-    private func installMouseTap() {
-        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseDragged.rawValue)
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly, eventsOfInterest: mask, callback: { _, type, ev, ctx in
-            let wm = Unmanaged<WindowMotion>.fromOpaque(ctx!).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput { if let t = wm.mouseTap { CGEvent.tapEnable(tap: t, enable: true) }; return Unmanaged.passUnretained(ev) }
-            if type == .leftMouseDown { wm.dragChecked = false }
-            else if type == .leftMouseDragged, !wm.dragChecked, !wm.memory.isEmpty, wm.enabled {
-                wm.dragChecked = true
-                let p = ev.location
-                // let the drag move the window a little first, then look
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { wm.checkUnsnap(cursor: p) }
-            }
-            return Unmanaged.passUnretained(ev)
-        }, userInfo: me) else { mtlog("window motion: mouse tapCreate failed"); return }
-        mouseTap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
-    }
 
     private func checkUnsnap(cursor: CGPoint) {
         guard NSEvent.pressedMouseButtons & 1 == 1, let (window, app, pid) = focusedWindow(), pid != getpid() else { return }

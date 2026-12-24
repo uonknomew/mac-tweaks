@@ -170,7 +170,7 @@ final class MicrophoneControls: NSObject, NSMenuDelegate {
  private let trackpadOffKey = "trackpadOffWanted"
  var held=false;var holdWork:DispatchWorkItem?;var picker:MicWheelView?;var pickerMics:[Mic]=[]
  var pickerOffset:CGFloat=0;var pickerTarget:CGFloat=0;var pickerDisplayLink:CADisplayLink?;var pickerLastFrame:CFTimeInterval=0;var pickerTravel:CGFloat=0;var pickerSafety:DispatchWorkItem?
- var pointerTap:CFMachPort?;var pointerSource:CFRunLoopSource?;var pointerLocked=false;var pointerPosition=CGPoint.zero;var gestureStepped=false;var gestureDirection:CGFloat=0
+ var pointerLocked=false;let pointerPosition=Shared(CGPoint.zero);private let pointerTravel=Shared(CGFloat(0));var gestureStepped=false;var gestureDirection:CGFloat=0
  var pickerScreen:NSScreen?
  let audioQueue = DispatchQueue(label:"com.uonknomew.microphone-switch.routing",qos:.userInitiated)
  func start() {
@@ -489,10 +489,13 @@ final class MicrophoneControls: NSObject, NSMenuDelegate {
     if abs(pickerTravel)>=16 {stepPicker(pickerTravel>0 ? 1:-1);gestureStepped=true;pickerTravel=0}
    } else if abs(delta)>0 {stepPicker(delta>0 ? 1:-1)}
   } else {
-   guard [.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged].contains(event.type) else{return}
-   pickerTravel += event.deltaY
-   if abs(pickerTravel)>=36 {stepPicker(pickerTravel>0 ? 1:-1);pickerTravel=0}
+   movePicker(by:event.deltaY)
   }
+ }
+ func movePicker(by distance:CGFloat){
+  guard picker != nil else{return}
+  pickerTravel += distance
+  if abs(pickerTravel)>=36 {stepPicker(pickerTravel>0 ? 1:-1);pickerTravel=0}
  }
  func stepPicker(_ direction:CGFloat){
   let next=max(0,min(CGFloat(pickerMics.count-1),pickerTarget+direction))
@@ -509,33 +512,31 @@ final class MicrophoneControls: NSObject, NSMenuDelegate {
   }
   fflush(stdout)
  }
- func capturePointer()->Bool {
-  pointerPosition=CGEvent(source:nil)?.location ?? .zero
-  let kinds:[CGEventType]=[.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.scrollWheel,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp]
-  let mask=kinds.reduce(CGEventMask(0)){$0 | (CGEventMask(1) << $1.rawValue)}
-  let callback:CGEventTapCallBack={_,type,event,context in
-   guard let context else{return Unmanaged.passUnretained(event)}
-   let owner=Unmanaged<MicrophoneControls>.fromOpaque(context).takeUnretainedValue()
-   if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {if let tap=owner.pointerTap{CGEvent.tapEnable(tap:tap,enable:true)};return Unmanaged.passUnretained(event)}
-   guard owner.picker != nil else{return Unmanaged.passUnretained(event)}
-   if let nsEvent=NSEvent(cgEvent:event){owner.movePicker(nsEvent)}
-   if type != .scrollWheel {CGWarpMouseCursorPosition(owner.pointerPosition)}
+ // While the picker is open every pointer event is its own; moves are added up so a fast mouse can't flood the main thread.
+ private lazy var pointerTap=InputTap("mic picker",at:.cghidEventTap,armed:false,mask:InputTap.mask([.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.scrollWheel,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp])) { [unowned self] type,event in
+  if type == .scrollWheel {
+   if let copy=event.copy() {InputHub.onMain{if let scroll=NSEvent(cgEvent:copy){self.movePicker(scroll)}}}
    return nil
   }
-  let context=Unmanaged.passUnretained(self).toOpaque()
-  guard let tap=CGEvent.tapCreate(tap:.cghidEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:callback,userInfo:context) ?? CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:callback,userInfo:context) else{return false}
-  pointerTap=tap
-  let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0);pointerSource=source
-  CFRunLoopAddSource(CFRunLoopGetMain(),source,.commonModes)
-  CGEvent.tapEnable(tap:tap,enable:true)
+  CGWarpMouseCursorPosition(pointerPosition.value)
+  guard [.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged].contains(type) else{return nil}
+  let distance=CGFloat(event.getIntegerValueField(.mouseEventDeltaY))
+  guard distance != 0 else{return nil}
+  let waiting=pointerTravel.with{sum in defer{sum += distance};return sum != 0}
+  if !waiting {InputHub.onMain{self.movePicker(by:self.pointerTravel.with{sum in defer{sum=0};return sum})}}
+  return nil
+ }
+ func capturePointer()->Bool {
+  pointerPosition.value=CGEvent(source:nil)?.location ?? .zero
+  pointerTap.armed=true
+  guard pointerTap.healthy else{pointerTap.armed=false;return false}
   let result=CGAssociateMouseAndMouseCursorPosition(0);pointerLocked = result == .success
   print("Pointer interception active; decoupling succeeded: \(pointerLocked)");fflush(stdout)
   return true
  }
  func releasePointer(){
   if let escape=escapeHotkey{UnregisterEventHotKey(escape);escapeHotkey=nil}
-  if let tap=pointerTap{CGEvent.tapEnable(tap:tap,enable:false);CFMachPortInvalidate(tap)};pointerTap=nil
-  if let source=pointerSource{CFRunLoopRemoveSource(CFRunLoopGetMain(),source,.commonModes)};pointerSource=nil
+  if pointerTap.armed {pointerTap.armed=false}
   if pointerLocked {CGAssociateMouseAndMouseCursorPosition(1);pointerLocked=false}
   // No cursor hiding or relocation: it stays visibly at its original position.
  }
