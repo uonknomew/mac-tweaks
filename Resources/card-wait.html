@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Lyric card</title><meta name="robots" content="noindex"><meta name="theme-color" content="#08070b">
+<style>html,body{margin:0;height:100%;background:#08070b;color:#fff;font:600 17px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif}
+body{display:grid;place-content:center;justify-items:center;gap:18px;text-align:center;padding:24px;box-sizing:border-box}
+i{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.2);border-top-color:#fff;animation:s .9s linear infinite}@keyframes s{to{transform:rotate(1turn)}}
+.no i{display:none}a{color:#fff}</style></head>
+<body><i></i><div id="t">Your card is on its way…</div>
+<script>
+// GitHub needs most of a minute to show a new page. Until then this one stands in and plays the card straight from the repo.
+(async function () {
+  const t = document.getElementById("t"), path = location.pathname.split("/").filter(Boolean), id = path.pop() || "";
+  const raw = "https://raw.githubusercontent.com/{{repo}}/HEAD/";
+  const gone = () => { document.body.className = "no"; t.textContent = "This card isn't online any more."; };
+  if (!/^[a-z0-9]{6}$/.test(id) || path.length > 1) return gone();
+  const get = (f) => fetch(raw + f + "?" + Date.now(), { cache: "no-store" });
+  for (let n = 0; n < 12; n++) {
+    try {
+      const r = await get(id + ".html");
+      if (r.ok) {
+        // the card fetches its own sound and video from the repo while they are missing here
+        const html = await r.text(), at = location.origin + (path[0] ? "/" + path[0] : "") + "/";
+        const page = html.replace("<html ", "<html data-soon ").replaceAll('src="' + at + "v/" + id + "-c", 'src="' + raw + "v/" + id + "-c").replaceAll('href="' + at + "v/" + id + "-c", 'href="' + raw + "v/" + id + "-c");
+        document.open(); document.write(page); document.close();
+        return;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 2500));
+  }
+  gone();
+})();
+</script></body></html>

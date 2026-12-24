@@ -59,7 +59,7 @@ Small fixes for the parts of macOS that almost work the way you want. One menu b
 |---|---|
 | **Discord activity** | After Effects, Photoshop, Claude or Codex shows as your Discord activity, like a game. Bring your own application IDs. |
 | **AltServer Touch ID** | Fills AltServer's Apple Account prompt after Touch ID. The password is sealed to the Secure Enclave and only opens after Touch ID or your Mac password. |
-| **Spotify bridge** | Trackpad swipe phases, the song's beat and the Dock position on `127.0.0.1:47821` for Spicetify extensions. Answers only Spotify's own page; websites are refused. |
+| **Spotify bridge** | Trackpad swipe phases, the song's beat, the sound for [lyric cards](#lyric-card-links) and the Dock position on `127.0.0.1:47821` for Spicetify extensions. Answers only Spotify's own page; websites are refused. |
 
 **On by default:** ⌘W/⌘Q and middle-click in Mission Control (macOS 27), the Dock and the switcher, animated snapping (needs Rectangle Pro), tab overview shortcuts, Safari's Merge All Windows helper, screenshot toolbar placement, the Dock gap fix, play/pause under the pointer, and AirPods staying headphones. Everything else starts switched off. Open **Mac Tweaks Settings…** from the menu bar icon (or open the app again) to choose.
 
@@ -108,6 +108,16 @@ A few things are plain `defaults` keys (domain `com.uonknomew.mactweaks`):
 | `nativeTabsCloseNames`, `nativeTabsShowTitles`, `nativeTabsExitTitles`, `nativeTabsViewMenu` | Menu and button names when macOS is not in English. |
 
 Logs go to `~/Library/Logs/MacTweaks.log`.
+
+## Lyric card links
+
+[Spotify Tweaks](https://github.com/uonknomew/Spotify-Tweaks-Mac) makes animated lyric cards inside Spotify. With **Spotify bridge** on, Mac Tweaks records the lines you picked, only from Spotify and only while a card is being made (macOS asks once). It can also put a card online as a page with sound, so you can send it as a link:
+
+1. Make a public repo on GitHub, for example `your-name/cards`, with any file in it. In its Settings → Pages, publish from the `main` branch.
+2. Install the [GitHub command line tool](https://cli.github.com) and sign in with `gh auth login`.
+3. In Mac Tweaks Settings, write `your-name/cards` under **Spotify bridge**.
+
+A link is ready about half a minute after you press **Copy link**; most of that passes while your lines are being recorded. The page, the picture, a silent preview and the sound of your lines are public for anyone who has the address. To take a card down, delete its files from the repo. Leave the field empty and nothing goes online.
 
 ## Privacy
 

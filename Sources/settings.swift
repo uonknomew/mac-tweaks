@@ -578,11 +578,30 @@ struct SettingsView: View {
                     if a.altSignIn.hasSaved { Button("Forget Saved Account") { m.write { a.altSignIn.forget() }; m.objectWillChange.send() } }
                 }
                 TweakRow(title: "Spotify bridge",
-                         detail: "Serves trackpad swipe phases, the beat of the playing song and the Dock's position on 127.0.0.1:47821, for Spicetify extensions.",
+                         detail: "Serves trackpad swipe phases, the beat of the playing song, the sung part for lyric cards and the Dock's position on 127.0.0.1:47821, for Spicetify extensions.",
                          needs: "Takes effect after a relaunch",
-                         on: m.key("spotifyBridge"))
+                         on: m.key("spotifyBridge")) {
+                    CardLinksField()
+                }
             }
         }
+    }
+}
+
+/// Lyric cards as web pages: off while the field is empty.
+struct CardLinksField: View {
+    @AppStorage("cardLinksRepo") private var repo = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Lyric card links", text: $repo, prompt: Text("your-name/cards"))
+            Text(problem ?? "A public GitHub Pages repo of yours. Lyric cards you send to your iPhone or copy as a link go online there, with their sound, for anyone who has the link. Empty: the video goes over AirDrop.")
+                .font(.caption).foregroundStyle(problem == nil ? Color.tweakDetail : .orange).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    private var problem: String? {
+        guard !repo.isEmpty else { return nil }
+        guard CardShare.valid(repo) else { return "Write it as your-name/repo." }
+        return CardShare.gh == nil ? "This needs the GitHub command line tool (gh), signed in to your account." : nil
     }
 }
 

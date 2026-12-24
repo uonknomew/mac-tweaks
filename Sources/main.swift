@@ -274,6 +274,7 @@ final class ScrollPhases {
     var lastPhase: Int64 = 0
     let beat = SpotifyBeat()
     let dockReport = DockReport()
+    let cardClip = CardClip()
 
     func start() {
         startServer()
@@ -346,9 +347,9 @@ final class ScrollPhases {
         }
         c.start(queue: .main)
         c.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
-            guard let self = self, let data = data, let req = String(data: data, encoding: .utf8) else { c.cancel(); return }
-            // headers only: a request body can never be read as a header
-            let head = req.range(of: "\r\n\r\n").map { String(req[..<$0.lowerBound]) } ?? req
+            // headers only: a request body can never be read as a header (and may be binary: the finished lyric card)
+            let end = data?.range(of: Data("\r\n\r\n".utf8))
+            guard let self = self, let data = data, let head = String(data: end.map { data[..<$0.lowerBound] } ?? data, encoding: .utf8) else { c.cancel(); return }
             let lines = head.components(separatedBy: "\r\n")
             let line = lines.first ?? ""
             // Only Spotify's own page may use the bridge. A browser always names the page a request comes from in
@@ -391,6 +392,7 @@ final class ScrollPhases {
                 self.watchDockClose(c)
                 return
             }
+            if self.cardClip.handle(line, header, body: end.map { Data(data[$0.upperBound...]) } ?? Data(), c, beat: self.beat, cors: cors) { return }
             if line.hasPrefix("POST /tick") {
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             }

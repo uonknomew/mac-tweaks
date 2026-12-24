@@ -10,7 +10,7 @@ EXTRA=(${=MT_EXTRA_SOURCES:-})
 FLAGS=(${=MT_SWIFT_FLAGS:-})
 rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos26.0" $FLAGS Sources/*.swift $EXTRA -o "$APP/Contents/MacOS/Mac Tweaks"
-cp Resources/mirror.py Resources/phoneaudio.py "$APP/Contents/Resources/"
+cp Resources/mirror.py Resources/phoneaudio.py Resources/card-page.html Resources/card-wait.html "$APP/Contents/Resources/"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cp LICENSE Resources/MenuBarHider-LICENSE "$APP/Contents/Resources/"

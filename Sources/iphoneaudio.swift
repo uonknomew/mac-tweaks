@@ -52,8 +52,8 @@ final class IPhoneAudio {
     }
 
     /// A Python with pymobiledevice3: the one named in defaults, else Application Support/Mac Tweaks/pmd3.
-    private func python() -> String? {
-        let candidates = [UserDefaults.standard.string(forKey: Self.pythonKey), NSHomeDirectory() + "/Library/Application Support/Mac Tweaks/pmd3/bin/python3"].compactMap { $0 }
+    static func python() -> String? {
+        let candidates = [UserDefaults.standard.string(forKey: pythonKey), NSHomeDirectory() + "/Library/Application Support/Mac Tweaks/pmd3/bin/python3"].compactMap { $0 }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
@@ -70,7 +70,7 @@ final class IPhoneAudio {
 
     private func launch() {
         guard let script = Bundle.main.path(forResource: "phoneaudio", ofType: "py") else { status = "missing the audio helper"; return }
-        guard let python = python() else { status = "needs pymobiledevice3 (a Python with it in Application Support/Mac Tweaks/pmd3)"; return }
+        guard let python = Self.python() else { status = "needs pymobiledevice3 (a Python with it in Application Support/Mac Tweaks/pmd3)"; return }
         let p = Process(), input = Pipe(), errors = Pipe()
         p.executableURL = URL(fileURLWithPath: python)
         p.arguments = ["-I", "-B", script]

@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>6.0.3</string>
+	<string>6.1</string>
 	<key>CFBundleVersion</key>
-	<string>603</string>
+	<string>610</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
@@ -25,7 +25,7 @@
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Mac Tweaks presses play/pause in Spotify or Music when you press the play/pause key with the pointer over them.</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>The Spotify bridge listens to Spotify’s audio only, to find the beat for a Spicetify extension. Nothing is recorded or saved.</string>
+	<string>Mac Tweaks listens to Spotify’s audio only: to find the beat, and to put the lines you pick into a lyric card.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Mac Tweaks reads your USB-connected iPhone as a capture device so its audio can play on this Mac. No video is requested or saved.</string>
 	<key>NSHumanReadableCopyright</key>
