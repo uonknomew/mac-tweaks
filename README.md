@@ -111,7 +111,7 @@ Logs go to `~/Library/Logs/MacTweaks.log`.
 
 ## Lyric card links
 
-[Spotify Tweaks](https://github.com/uonknomew/Spotify-Tweaks-Mac) makes animated lyric cards inside Spotify. With **Spotify bridge** on, Mac Tweaks records the lines you picked, only from Spotify and only while a card is being made (macOS asks once). It can also put a card online as a page with sound, so you can send it as a link:
+[Spotify Tweaks](https://github.com/uonknomew/Spotify-Tweaks-Mac) makes animated lyric cards inside Spotify. With **Spotify bridge** on, Mac Tweaks records the lines you picked, only from Spotify and only while a card is being made (macOS asks once). It listens to the recording on your Mac to find out when each word is sung, so the words light up with the voice; that uses the speech recognition built into macOS and works for languages whose model is already installed. It can also put a card online as a page with sound, so you can send it as a link:
 
 1. Make a public repo on GitHub, for example `your-name/cards`, with any file in it. In its Settings → Pages, publish from the `main` branch.
 2. Install the [GitHub command line tool](https://cli.github.com) and sign in with `gh auth login`.

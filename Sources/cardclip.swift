@@ -8,6 +8,8 @@ import Network
 //   GET  /clip            {"ok":true,"recording":false,"error":""}
 //   POST /clip?ms=20000   records Spotify only (Core Audio process tap), answers with a WAV when ms have passed or on /clip-stop.
 //                         X-Start = when the first sample left Spotify (ms since 1970). mute=1 keeps the speakers silent meanwhile.
+//                         words=1: the card will ask when each word is sung.
+//   POST /clip-words      when each word is sung, from what has been recorded so far or from the recording that just ended (see cardwords.swift)
 //   POST /clip-stop       ends the recording early
 //   POST /card?name=…     an MP4 body: saved in Downloads; airdrop=1 also opens AirDrop with it, link=… goes on the clipboard for the story.
 //   POST /card?begin=1&…  puts a card online while its sound is still being recorded (body: length, the live card's data as JSON, the silent preview as MP4), answers with its id
@@ -20,10 +22,11 @@ final class CardClip {
     static let maxMs = 120_000, maxUpload = 300 << 20
     private var tapID = AudioObjectID(kAudioObjectUnknown), aggID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    private let share = CardShare()
+    private let share = CardShare(), words = CardWords()
     private let q = DispatchQueue(label: "mactweaks.cardclip", qos: .userInitiated)
     // touched only on q
     private var samples: [Float] = [], startMs = 0.0, rate = 48000.0, limit = 0
+    private var done: [Float] = []      // the last recording, kept for a moment so its words can still be asked for
     // touched only on main
     private var client: NWConnection?, cors = "", timer: Timer?
     private(set) var error = ""
@@ -41,7 +44,21 @@ final class CardClip {
             guard !recording else { reply(c, 409, json(["error": "Already recording."]), cors); return true }
             let ms = min(Self.maxMs, max(500, Int(arg("ms") ?? "") ?? 20_000))
             self.cors = cors; client = c; error = ""
+            if arg("words") == "1" { words.warm() }
             watch(c); begin(ms, mute: arg("mute") == "1", beat: beat, tries: 12)
+        case ("POST", "/clip-words"):
+            let size = Int(headers("content-length") ?? "") ?? 0
+            guard size > 0, size <= 200_000 else { reply(c, 413, Data(), cors); return true }
+            receive(c, body, size) { [weak self] data in
+                guard let self, let data, let ask = try? JSONDecoder().decode(CardWords.Ask.self, from: data), ask.ok else { self?.reply(c, 400, Data(), cors); return }
+                let (sound, start, rate) = self.q.sync { (self.samples.isEmpty ? self.done : self.samples, self.startMs, self.rate) }
+                guard start > 0, sound.count > Int(rate) else { self.reply(c, 409, self.json(["error": "Nothing recorded."]), cors); return }
+                self.words.find(ask, sound, rate, start) { [weak self] found in
+                    var out = found
+                    if !out.isEmpty { out["start"] = start; out["head"] = Self.wav(Array(sound.prefix(Int(rate) * 8)), rate).base64EncodedString() }
+                    self?.reply(c, 200, self?.json(out) ?? Data(), cors)
+                }
+            }
         case ("POST", "/clip-stop"):
             finish(); reply(c, 204, Data(), cors)
         case ("GET", "/card"):
@@ -91,7 +108,7 @@ final class CardClip {
     private func watch(_ c: NWConnection) {
         c.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, done, err in
             guard let self, self.client === c else { return }
-            if done || err != nil { self.client = nil; self.timer?.invalidate(); self.teardown(); c.cancel(); return }
+            if done || err != nil { self.client = nil; self.timer?.invalidate(); self.teardown(); self.words.drop(); c.cancel(); return }
             self.watch(c)
         }
     }
@@ -115,7 +132,7 @@ final class CardClip {
         var a = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(tapID, &a, 0, nil, &sz, &fmt)
         let r = fmt.mSampleRate > 0 ? fmt.mSampleRate : 48000
-        q.sync { samples = []; samples.reserveCapacity(Int(r) * 2 * ms / 1000); startMs = 0; rate = r; limit = Int(r * Double(ms) / 1000) * 2 }
+        q.sync { samples = []; done = []; samples.reserveCapacity(Int(r) * 2 * ms / 1000); startMs = 0; rate = r; limit = Int(r * Double(ms) / 1000) * 2 }
         let d: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Mac Tweaks lyric card",
             kAudioAggregateDeviceUIDKey: "com.uonknomew.mactweaks.card." + UUID().uuidString,
@@ -158,7 +175,11 @@ final class CardClip {
         client = nil
         let (wav, start, heard) = q.sync { () -> (Data, Double, Bool) in
             let w = Self.wav(samples, rate), heard = samples.contains { abs($0) > 1e-5 }
-            samples = []; return (w, startMs, heard)
+            done = samples; samples = []; return (w, startMs, heard)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self, self.client == nil else { return }
+            self.words.drop(); self.q.async { self.done = [] }
         }
         // without the permission macOS hands over silence instead of an error
         guard start > 0, heard else { error = "Mac Tweaks only heard silence. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then try again."; mtlog("card clip: silence"); reply(c, 500, json(["error": error]), cors); return }
@@ -166,7 +187,7 @@ final class CardClip {
     }
 
     private func fail(_ why: String) {
-        error = why; mtlog("card clip: \(why)")
+        error = why; mtlog("card clip: \(why)"); words.drop()
         teardown(); timer?.invalidate(); timer = nil
         if let c = client { client = nil; reply(c, 500, json(["error": why]), cors) }
     }

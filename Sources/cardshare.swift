@@ -22,7 +22,7 @@ final class CardShare {
             return String(decoding: try JSONEncoder().encode(d), as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c")
         }
     }
-    struct Sung: Codable { var env: String }
+    struct Sung: Codable { var env: String, w: [[Double]]? }   // the beat, and when each word is really sung
     /// a body is: length, JSON, MP4
     static func unpack<T: Decodable>(_ d: Data, _ type: T.Type) -> (T, Data)? {
         guard d.count > 4 else { return nil }
@@ -63,10 +63,16 @@ final class CardShare {
             let dir = Self.folder(repo), full = dir.appendingPathComponent("v/\(id).mp4"), fm = FileManager.default
             if var card = self.waiting[id] {
                 card.live.env = sung.env
+                if let w = sung.w, w.map(\.count) == card.live.w.map(\.count), w.joined().allSatisfy(\.isFinite) { let end = card.live.dur; card.live.w = w.map { $0.map { min(max($0, 0), end) } } }
                 // A repo that GitHub publishes from its branch starts over with every push, so there the sound waits until the page is up.
                 let first = !toPhone && !fm.fileExists(atPath: dir.appendingPathComponent(".github/workflows").path) ? Result { try self.untilLive(Self.base(repo), id) } : nil
-                try self.sound(data, card, id, repo, video: toPhone); self.waiting[id] = nil
-                if !toPhone {
+                if toPhone {
+                    // the iPhone gets the video from this Mac at once, the page's sound goes up beside it. run() waits for both
+                    try data.write(to: Self.film(id)); let g = DispatchGroup(); g.enter()
+                    DispatchQueue.global(qos: .userInitiated).async { self.sent = Result { try self.sound(data, card, id, repo, video: false) }; g.leave() }
+                    self.sending = (g, id, { self.waiting[id] = nil; try data.write(to: full); try self.push(repo, "Video of card " + id) })
+                } else {
+                    try self.sound(data, card, id, repo, video: false); self.waiting[id] = nil
                     // the full video is only for "Instagram story" on the page: the link doesn't wait for it
                     self.q.async { try? data.write(to: full); try? self.push(repo, "Video of card " + id) }
                     if let first { try first.get() } else { try self.untilLive(Self.base(repo), id) }
@@ -105,7 +111,13 @@ final class CardShare {
             let r = Result { () throws -> Answer in
                 let url = try link(repo)
                 guard toPhone else { return Answer(url: url, phone: "") }
-                if let made = self.story(url, repo) { return made }
+                let made = self.story(url, repo)
+                if let (g, id, rest) = self.sending {
+                    self.sending = nil; g.wait(); try? FileManager.default.removeItem(at: Self.film(id))
+                    if case .failure(let e) = self.sent { throw Problem("The card's page didn't get online, so don't post the story yet. " + e.localizedDescription) }
+                    self.q.async { try? rest() }
+                }
+                if let made { return made }
                 self.say("Opening it on your iPhone…")
                 return Answer(url: url, phone: self.openOnPhone(url + "#send") ? "opened" : "")
             }
@@ -122,6 +134,8 @@ final class CardShare {
             }
         }
     }
+    private var sending: (DispatchGroup, String, () throws -> Void)?, sent = Result<Void, Error>.success(())      // q, or beside it while q waits
+    private static func film(_ id: String) -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("card-\(id).mp4") }
     private func say(_ s: String) { DispatchQueue.main.async { self.step = s } }
 
     private static func base(_ repo: String) -> String {
@@ -319,9 +333,8 @@ final class CardShare {
             guard let udid = Self.phones().compactMap({ $0["udid"] as? String }).first else { return nil }
             d.set(udid, forKey: "cardStoryPhone")
         }
-        // the page asks for the video in exactly this version: GitHub can't have remembered that address as missing
-        let version = page.contains("/^#auto") ? (try? git(Self.folder(repo), ["rev-parse", "HEAD"], 5)) ?? "" : ""      // cards from before 6.1.2 don't know it
-        let job: [String: Any] = ["url": url, "version": version, "text": "Tap to play the lyrics", "words": Array(words.prefix(60))]
+        guard let video = [Self.film(id), Self.folder(repo).appendingPathComponent("v/\(id).mp4")].first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
+        let job: [String: Any] = ["url": url, "video": video.path, "text": "Tap to play the lyrics", "words": Array(words.prefix(60))]
         if call.map({ !$0.script.isRunning || !Self.hand(job, to: $0.put) }) ?? true {
             hangUp(); call = dial(job)      // nothing is connected yet: the job goes along at once
         }

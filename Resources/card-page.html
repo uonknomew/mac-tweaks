@@ -140,6 +140,14 @@ lines.forEach((l, i) => { l.li = i; l.words.forEach((w) => (w.li = i)); });
 const words = lines.flatMap((l) => l.words); words.forEach((w, i) => (w.i = i));
 const start = lines.map((l) => l.words[0].t), last = lines.length - 1, DUR = D.dur;
 const beatOf = (d) => Array.from(d.env || "", (c) => parseInt(c, 36) / 35); let env = beatOf(D);
+// Once every line has been sung and the song goes on, the scroll of the karaoke look comes to rest with all of them in the picture.
+let rest = 0;
+const settled = (w) => { const at = Math.max(...w.flat()) + 1; rest = DUR - at > 1.2 ? at : Infinity; }; settled(D.w);
+// this page can be here before the recording: the beat and the moment each word is really sung come after it
+function sung(d) {
+  env = beatOf(d);
+  if (d.w?.length === D.w.length) { D.lines.map((text, li) => [text, d.w[li]]).filter(([text]) => /\S/.test(text)).forEach(([, at], li) => { lines[li].words.forEach((w, i) => (w.t = at[i] ?? at[at.length - 1])); start[li] = lines[li].words[0].t; }); settled(d.w); }
+}
 
 // The same layout as the card: karaoke is a scroll, the others fill the picture with the biggest type that fits.
 const probe = document.createElement("canvas").getContext("2d"), FONT = getComputedStyle(stage).fontFamily;
@@ -178,6 +186,7 @@ function fit(style) {
       });
       o.lineY[li] = (y0 + y) / 2; y += lh * 0.55;
     });
+    o.tall = y - lh * 0.55;   // the karaoke block starts at 0
     o.big = lines.map((l) => l.words.reduce((a, b) => (o.p[b.i].w > o.p[a.i].w ? b : a)).i);
     return o;
   }
@@ -214,7 +223,14 @@ function fetchSound() {
     .catch(() => { late = false; sound = false; document.body.classList.remove("on"); });   // the words go on without it, the next tap tries again
 }
 audio.addEventListener("error", fetchSound); if (audio.error || audio.networkState === 3) fetchSound();
-if (!env.length) part(ID + ".html", 40, "text").then(async (t) => { if (!/"env":"\w/.test(t)) t = await (await fetch(RAW + ID + ".html", { cache: "no-store" })).text(); env = beatOf(JSON.parse(t.split('application/json">')[1].split("<\/script>")[0])); }).catch(() => {});
+if (!env.length) (async () => {     // an address that still remembers the early page is asked again
+  for (let n = 0; n < 20; n++) {
+    for (const get of [() => part(ID + ".html", 40, "text"), () => fetch(RAW + ID + ".html?" + Date.now(), { cache: "no-store" }).then((r) => r.text())]) try {
+      const t = await get(); if (/"env":"\w/.test(t)) return sung(JSON.parse(t.split('application/json">')[1].split("<\/script>")[0]));
+    } catch {}
+    await nap(2000 + n * 500);
+  }
+})();
 audio.addEventListener("ended", () => { if (sound && !tail) tail = 0.001; });
 document.addEventListener("visibilitychange", () => { if (document.hidden) audio.pause(); else if (sound && !paused && scrub === null) audio.play().catch(() => {}); });
 function tick(dt) {
@@ -227,7 +243,7 @@ function tick(dt) {
   } else clock += dt;
   if (clock >= DUR - 0.02) tail = 0.001;
 }
-function again() { clock = 0; tail = 0; act = 0; if (sound) { audio.currentTime = 0; audio.play().catch(() => {}); } }
+function again() { clock = 0; tail = 0; act = 0; quiet = 0; if (sound) { audio.currentTime = 0; audio.play().catch(() => {}); } }
 
 // ---------- the looks ----------
 // mix goes from look a to look b. A swipe moves it with the finger, so the words travel from one layout into the other.
@@ -247,6 +263,11 @@ function pose(si, w, t, o) {
     o.y = p.y - cam + TOP + (H - TOP - FOOT) * 0.36 - pulse * 5 * k;
     o.a = lerp(d < 0 ? 0.5 : 0.3, lerp(0.34, 1, lit), clamp(1.5 - Math.abs(d) * 2)) * clamp(Math.min((o.y - top) / 60, (bottom - o.y) / 60) + 0.1);
     o.b = clamp(Math.abs(d) - 0.4, 0, 2) * 2.4 * k; o.s = 1 + pulse * 0.055; o.g = pulse;
+    if (quiet > 0) {
+      const room = H - TOP - FOOT, z = shrunk(S);
+      o.x = lerp(o.x, X + (p.x - X) * z, quiet); o.y = lerp(o.y, TOP + room / 2 + (p.y - S.tall / 2) * z, quiet);
+      o.s = lerp(o.s, z, quiet); o.a = lerp(o.a, 1, quiet); o.b *= 1 - quiet;
+    }
   } else if (style === "aurora") {
     const q = clamp(since / 0.9), e = easeExp(since / 0.7), f = Math.sin(now / 1100 + w.i * 1.7) * 5 * k;
     o.a = lerp(0.17, 1, clamp(e * 1.4)); o.y += f - Math.sin(Math.PI * Math.sqrt(q)) * 20 * k; o.s = 1 + Math.sin(Math.PI * Math.sqrt(q)) * 0.06; o.g = since >= 0 ? (1 - q) * 0.9 : 0;
@@ -260,7 +281,8 @@ function pose(si, w, t, o) {
     if (burst) { const r = Math.abs(Math.sin(Math.floor(now / 40) * 12.9898 + p.row * 78.233)); if (r > 0.55) o.x += (r - 0.77) * 260 * k; }
   }
 }
-const shake = { x: 0, y: 0 }; let burst = false;
+const shake = { x: 0, y: 0 }; let burst = false, quiet = 0;
+const shrunk = (S) => Math.min(1, (H - TOP - FOOT) / S.tall), SONG = STYLES.indexOf("karaoke");     // how small all lines get to be in the picture together
 const accent = D.pal.map((c) => c.map((v) => Math.min(255, v * 0.72 + 100)));
 
 // ---------- touch: every tap is a wave that rolls through the picture and lifts the words it passes ----------
@@ -291,6 +313,9 @@ function draw(dt) {
   const t = clock, m = mix.m, two = m > 0.001, A = L[mix.a], B = L[mix.b], size = two ? lerp(A.size, B.size, m) : A.size, base = size / mix.size;
   cur = lineAt(t);
   if (scrub !== null) act = scrub; else act += (cur - act) * (1 - Math.exp(-dt * 9.5));
+  const to = scrub !== null || L[SONG].size * shrunk(L[SONG]) < 11 ? 0 : easeOut((t - rest) / 1.5), way = to - quiet;
+  quiet += way * (way > 0 && way < 0.25 ? 1 : 1 - Math.exp(-dt * 9.5)); if (quiet < 0.002) quiet = 0;      // a touch lets go of it softly
+  const still = quiet * ((mix.a === SONG ? 1 - m : 0) + (two && mix.b === SONG ? m : 0));
   shake.x = shake.y = 0;
   const since = t - start[cur]; if (since >= 0 && since < 0.25 && !calm && scrub === null) { const f = (1 - since / 0.25) * 9 * k; shake.x = Math.sin(now * 0.09) * f; shake.y = Math.cos(now * 0.07) * f; }
   const g = STYLES[mix.a] === "glitch", ph = (t - 0.9) % 0.72; burst = g && !calm && !two && !paused && t > 0.9 && ph >= 0 && ph < 0.13; stage.classList.toggle("burst", burst);
@@ -304,7 +329,7 @@ function draw(dt) {
     for (const w of l.words) {
       const o = P[0]; pose(mix.a, w, t, o);
       if (two) { const q = P[1]; pose(mix.b, w, t, q); for (const n in o) o[n] = lerp(o[n], q[n], m); o.y -= Math.sin(m * Math.PI) * ((w.i * 53) % 9 - 4) * 9 * k; o.r += Math.sin(m * Math.PI) * (((w.i * 31) % 5) - 2) * 0.05; }
-      if (o.y < TOP + 16) o.a *= clamp((o.y - TOP + 12) / 28);   // nothing runs under the title
+      if (o.y < TOP + 16) o.a *= lerp(clamp((o.y - TOP + 12) / 28), 1, still);   // nothing runs under the title
       w.px = o.x; w.py = o.y; blur = Math.max(blur, o.b);
       const hide = o.a < 0.012, st = w.el.style;
       if (hide !== w.hide) { st.visibility = hide ? "hidden" : ""; w.hide = hide; }
@@ -380,9 +405,9 @@ function paint(dt) {
 let hoverLine = -1, touch = null;
 const visible = (li) => STYLES[mix.a] !== "karaoke" || lines[li].words.some((w) => !w.hide);
 function hit(x, y) {
-  const S = L[mix.a], half = S.lh * 0.62; let best = -1, near = 1e9;
-  const shift = lines[0].words[0].py - S.p[0].y - (STYLES[mix.a] === "karaoke" ? 0 : lines[0].words[0].py - S.p[0].y);
-  for (const r of S.rows) { const dy = Math.abs(y - r.y - shift); if (dy < half && dy < near && x > r.x0 - 24 && x < r.x1 + 24 && visible(r.li)) { near = dy; best = r.li; } }
+  const S = L[mix.a], song = mix.a === SONG, z = song ? lerp(1, shrunk(S), quiet) : 1, half = S.lh * 0.62 * z; let best = -1, near = 1e9;
+  const shift = song ? lines[0].words[0].py - S.p[0].y * z : 0, at = (v) => X + (v - X) * z;
+  for (const r of S.rows) { const dy = Math.abs(y - r.y * z - shift); if (dy < half && dy < near && x > at(r.x0) - 24 && x < at(r.x1) + 24 && visible(r.li)) { near = dy; best = r.li; } }
   return best;
 }
 const spacing = () => (STYLES[mix.a] === "karaoke" ? (L[mix.a].lineY[last] - L[mix.a].lineY[0]) / Math.max(1, last) || 90 : Math.max(56, (H - TOP - FOOT) / (last + 1.5)));
