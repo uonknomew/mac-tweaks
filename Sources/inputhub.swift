@@ -298,6 +298,7 @@ enum FrontApp {
     static var bundle: String { now.value.bundle }
     /// A game fills a screen and has taken the pointer: clicks and keys are the game's.
     static var playing: Bool { now.value.fullScreenGame && cursorVisible?() == 0 }
+    static var fullScreenGame: Bool { now.value.fullScreenGame }
 
     static func start() {
         let center = NSWorkspace.shared.notificationCenter

@@ -44,19 +44,23 @@ private struct DockOrientationBridge {
     typealias Read = @convention(c) (UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt32>) -> Void
     typealias Write = @convention(c) (UInt32, UInt32) -> Void
     typealias AutoHide = @convention(c) () -> UInt8
+    typealias SetAutoHide = @convention(c) (UInt8) -> Void
 
     let read: Read
     let write: Write
     let autoHide: AutoHide
+    let setAutoHide: SetAutoHide
 
     init?() {
         let library = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", RTLD_LAZY)
         guard let library, let read = dlsym(library, "CoreDockGetOrientationAndPinning"),
               let write = dlsym(library, "CoreDockSetOrientationAndPinning"),
-              let autoHide = dlsym(library, "CoreDockGetAutoHideEnabled") else { return nil }
+              let autoHide = dlsym(library, "CoreDockGetAutoHideEnabled"),
+              let setAutoHide = dlsym(library, "CoreDockSetAutoHideEnabled") else { return nil }
         self.read = unsafeBitCast(read, to: Read.self)
         self.write = unsafeBitCast(write, to: Write.self)
         self.autoHide = unsafeBitCast(autoHide, to: AutoHide.self)
+        self.setAutoHide = unsafeBitCast(setAutoHide, to: SetAutoHide.self)
     }
 
     var orientation: UInt32 {
@@ -70,6 +74,7 @@ private struct DockOrientationBridge {
 final class NativeDockEdges: NSObject, NSMenuDelegate {
     private struct Assignment {
         let identifier: String
+        let displayID: CGDirectDisplayID
         let name: String
         let frame: CGRect
         let isBuiltIn: Bool
@@ -78,6 +83,7 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
 
     private static let configurationKey = "PerDisplayDockEdges"
     private let bridge = DockOrientationBridge()
+    private let placement = DockPlacement(log: mtlog)
     private let defaults = UserDefaults.standard
     private let enabledKey = "PerDisplayDockEdgesEnabled"
     private var timer: Timer?
@@ -91,6 +97,11 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
     private var pendingSince: Date?
     private var lastDismiss = Date.distantPast
     private var tick = 0
+    /// The push on a side edge that was already answered, and when the pointer got there.
+    private var pushedDisplay: String?
+    private var pushSince: Date?
+    /// The display the Dock was opened on by request, until it is closed again.
+    private var opened: (display: Assignment, at: Date, awaySince: Date?)?
 
     /// The Dock side assigned to a display (same rules as the pointer tracking), for UI that should come out of it.
     static func edge(for screen: NSScreen) -> DockEdge {
@@ -114,7 +125,7 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
         let configured = (overrides[identifier] as? NSNumber).flatMap { DockEdge(rawValue: $0.uint32Value) }
         let edge = DockEdge.preferred(isBuiltIn: isBuiltIn, configured: configured, frame: screen.frame,
                                      displayCount: displayCount, lowestLandscapeMidY: lowestLandscapeMidY)
-        return Assignment(identifier: identifier, name: screen.localizedName, frame: screen.frame, isBuiltIn: isBuiltIn, edge: edge)
+        return Assignment(identifier: identifier, displayID: displayID, name: screen.localizedName, frame: screen.frame, isBuiltIn: isBuiltIn, edge: edge)
     }
 
     func start() {
@@ -123,12 +134,19 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         screensChanged()
+        placement.moved = { [weak self] in
+            guard let self, let display = self.assignments.first(where: { $0.identifier == self.lastDisplay }) else { return }
+            self.opened = (display, Date(), nil)
+        }
         if defaults.object(forKey: enabledKey) as? Bool ?? true { beginTracking() }
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        placement.stop()
+        if opened != nil, dockIsShowing() { tuckAway() }
+        opened = nil
         if let bridge, let baseline, baseline != 0, bridge.orientation == mostRecentWrite {
             bridge.write(baseline, 0)
         }
@@ -144,6 +162,8 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
             guard let self else { return }
             if self.assignments.count > 1 {
                 self.trackPointer(to: NSEvent.mouseLocation)
+                self.checkPush()
+                if self.opened != nil, self.tick % 6 == 0 { self.checkOpened() }
             } else if self.tick % 60 == 0, self.pendingDisplay == nil,
                       let display = self.assignments.first, display.isBuiltIn {
                 // A disconnect can leave the Dock on the last external edge without any mouse movement.
@@ -182,6 +202,8 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
         lastDisplay = nil
         pendingDisplay = nil
         pendingSince = nil
+        pushedDisplay = nil
+        pushSince = nil
         tick = 0
     }
 
@@ -213,6 +235,73 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
         armedDisplay = display.identifier
         pendingDisplay = display
         flushPendingEdge(reason: "armed on \(display.name)")
+    }
+
+    /// macOS never puts a side Dock on a display above or below the main one, so a push on that edge finds nothing there.
+    /// Open the Dock on it at that moment. Not while a button is held (scroll bars, dragging) or in a full-screen game,
+    /// and in a full-screen space only after a longer push, as macOS does.
+    private func checkPush() {
+        guard let point = lastPointer, let display = assignments.first(where: { $0.identifier == lastDisplay }),
+              display.edge != .bottom, armedDisplay == display.identifier else { pushedDisplay = nil; pushSince = nil; return }
+        guard display.edge.distance(from: point, to: display.frame) <= 1 else { pushSince = nil; return }
+        let since = pushSince ?? Date()
+        pushSince = since
+        guard pushedDisplay != display.identifier, pendingDisplay == nil, NSEvent.pressedMouseButtons == 0,
+              let bridge, bridge.autoHide() != 0, !FrontApp.fullScreenGame,
+              Date().timeIntervalSince(since) > (FullScreenSpace.isShowing(on: display.displayID) ? 0.6 : 0) else { return }
+        pushedDisplay = display.identifier
+        placement.open(on: display.displayID) { [weak self] in
+            guard let self, self.timer != nil, self.pushedDisplay == display.identifier else { return false }
+            return NSEvent.pressedMouseButtons == 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            guard let self, self.pushedDisplay == display.identifier, self.pushSince != nil else { return }
+            mtlog("dock edges: pushed on \(display.name)'s \(display.edge.title.lowercased()) edge, Dock \(self.dockIsShowing() ? "open" : "NOT open") (it is on display \(self.placement.display ?? 0), pointer on \(display.displayID))")
+        }
+    }
+
+    /// The Dock closes itself when the pointer leaves it. After being opened by request it misses that if the pointer was
+    /// never on it, and would stay open: close it once the pointer has been away for a moment.
+    private func checkOpened() {
+        guard var open = opened, Date().timeIntervalSince(open.at) > 0.3 else { return }
+        guard dockIsShowing() else { opened = nil; return }
+        let dock = dockContents()
+        let near = lastDisplay == open.display.identifier
+            && lastPointer.map { open.display.edge.distance(from: $0, to: open.display.frame) <= dock.thickness + 24 } == true
+        if near || dock.popupOpen || NSEvent.pressedMouseButtons != 0 { open.awaySince = nil; opened = open; return }
+        let since = open.awaySince ?? Date()
+        open.awaySince = since
+        opened = open
+        guard Date().timeIntervalSince(since) > 0.25 else { return }
+        opened = nil
+        tuckAway()
+        mtlog("dock edges: the pointer left the Dock, closed it")
+    }
+
+    /// Hiding switched off and straight on again: the setting ends as it was, and switching it on makes the Dock slide away.
+    private func tuckAway() {
+        guard let bridge, bridge.autoHide() != 0 else { return }
+        bridge.setAutoHide(0)
+        bridge.setAutoHide(1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if bridge.autoHide() == 0 { bridge.setAutoHide(1) } }
+    }
+
+    /// How far the Dock reaches from its edge, and whether a folder or menu is open on it.
+    private func dockContents() -> (thickness: CGFloat, popupOpen: Bool) {
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier else { return (100, false) }
+        func attr(_ e: AXUIElement, _ n: String) -> CFTypeRef? {
+            var x: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, n as CFString, &x) == .success ? x : nil
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        for list in (attr(app, kAXChildrenAttribute) as? [AXUIElement]) ?? [] where (attr(list, kAXRoleAttribute) as? String) == "AXList" {
+            var size = CGSize.zero
+            if let value = attr(list, kAXSizeAttribute), CFGetTypeID(value) == AXValueGetTypeID() { AXValueGetValue(value as! AXValue, .cgSize, &size) }
+            let popup = ((attr(list, kAXChildrenAttribute) as? [AXUIElement]) ?? []).contains { !((attr($0, kAXChildrenAttribute) as? [AXUIElement]) ?? []).isEmpty }
+            return (size.width > 0 ? min(size.width, size.height) + 20 : 100, popup)
+        }
+        return (100, false)
     }
 
     /// True while the Dock has anything on screen: the revealed Dock itself or a folder/stack popup. (Hidden auto-hide
@@ -267,6 +356,12 @@ final class NativeDockEdges: NSObject, NSMenuDelegate {
         if (!display.isBuiltIn && !autoHide) || bridge.orientation == edge.rawValue {
             pendingDisplay = nil
             pendingSince = nil
+            return
+        }
+        if autoHide, opened != nil, dockIsShowing(), !dockContents().popupOpen {
+            // Opened by request and left behind: Escape does nothing to it.
+            opened = nil
+            tuckAway()
             return
         }
         if autoHide && dockIsShowing() {
@@ -343,5 +438,19 @@ extension NativeDockEdges {
         settings[display] = Int(edge.rawValue)
         defaults.set(settings, forKey: Self.configurationKey)
         screensChanged()
+    }
+}
+
+/// Whether a display is showing a full-screen space.
+private enum FullScreenSpace {
+    private static let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static let connection = dlsym(library, "SLSMainConnectionID").map { unsafeBitCast($0, to: (@convention(c) () -> Int32).self) }
+    private static let current = dlsym(library, "SLSManagedDisplayGetCurrentSpace").map { unsafeBitCast($0, to: (@convention(c) (Int32, CFString) -> UInt64).self) }
+    private static let kind = dlsym(library, "SLSSpaceGetType").map { unsafeBitCast($0, to: (@convention(c) (Int32, UInt64) -> Int32).self) }
+
+    static func isShowing(on display: CGDirectDisplayID) -> Bool {
+        guard let connection, let current, let kind, let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue(),
+              let name = CFUUIDCreateString(nil, uuid) else { return false }
+        return kind(connection(), current(connection(), name)) == 4
     }
 }

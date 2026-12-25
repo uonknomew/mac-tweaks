@@ -19,7 +19,7 @@ Small fixes for the parts of macOS that almost work the way you want. One menu b
 ### Dock
 | | |
 |---|---|
-| **Dock side per display** | The Dock goes to the side you pick for the display your pointer is on (needs a second display; external ones also need the Dock set to hide). |
+| **Dock side per display** | The Dock goes to the side you pick for the display your pointer is on (needs a second display; external ones also need the Dock set to hide), also on a display above or below the main one, where macOS never puts a side Dock. |
 | **Gap fix** | A hidden Dock that still keeps windows away from its edge (a macOS bug) gets restarted. |
 
 ### App Switcher and Launcher
