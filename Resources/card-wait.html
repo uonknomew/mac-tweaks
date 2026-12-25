@@ -14,7 +14,7 @@ i{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.2)
   const raw = "https://raw.githubusercontent.com/{{repo}}/HEAD/";
   const gone = () => { document.body.className = "no"; t.textContent = "This card isn't online any more."; };
   if (!/^[a-z0-9]{6}$/.test(id) || path.length > 1) return gone();
-  const get = (f) => fetch(raw + f + "?" + Date.now(), { cache: "no-store" });
+  const path0 = location.pathname, get = (f) => fetch(raw + f + "?" + Date.now(), { cache: "no-store" });
   for (let n = 0; n < 12; n++) {
     try {
       const r = await get(id + ".html");
@@ -26,6 +26,7 @@ i{width:30px;height:30px;border-radius:50%;border:3px solid rgba(255,255,255,.2)
         return;
       }
     } catch {}
+    try { if (n && (await fetch(path0, { method: "HEAD", cache: "no-store" })).ok) return location.reload(); } catch {}      // GitHub shows it by now
     await new Promise((r) => setTimeout(r, 2500));
   }
   gone();

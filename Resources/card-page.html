@@ -89,16 +89,37 @@ const STYLES = ["aurora", "karaoke", "kinetic", "glitch"], NAMES = ["Aurora", "K
 const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v)), lerp = (a, b, p) => a + (b - a) * p;
 const easeOut = (p) => 1 - Math.pow(1 - clamp(p), 4), easeExp = (p) => (p = clamp(p), p >= 1 ? 1 : 1 - Math.pow(2, -10 * p));
 const backOut = (p) => { p = clamp(p); return 1 + 2.9 * Math.pow(p - 1, 3) + 1.9 * Math.pow(p - 1, 2); };
-const calm = matchMedia("(prefers-reduced-motion:reduce)").matches, auto = location.hash === "#auto", mine = auto || location.hash === "#send";
+const calm = matchMedia("(prefers-reduced-motion:reduce)").matches, auto = /^#auto\b/.test(location.hash), mine = auto || location.hash === "#send";
 const MP4 = { type: "video/mp4" }, phone = matchMedia("(pointer:coarse)").matches && !!navigator.share && !!window.File && !!navigator.canShare?.({ files: [new File([new Uint8Array(1)], "a.mp4", MP4)] });
 document.body.classList.toggle("phone", phone); document.body.classList.toggle("mine", phone && mine); document.body.classList.toggle("guest", !mine);
 if (!mine) $("by").innerHTML = "Made with <b>Spotify Tweaks for Mac</b>";
-const BASE = "{{base}}/", ID = "{{id}}", RAW = "https://raw.githubusercontent.com/" + BASE.split("/")[2].split(".")[0] + "/" + (BASE.split("/")[3] || BASE.split("/")[2]) + "/HEAD/";
+const BASE = "{{base}}/", ID = "{{id}}", REPO = BASE.split("/")[2].split(".")[0] + "/" + (BASE.split("/")[3] || BASE.split("/")[2]), RAW = "https://raw.githubusercontent.com/" + REPO + "/HEAD/";
 // The page is online before the song has even been recorded. Whatever isn't there yet comes straight from the repo.
+// All places are asked side by side, so one that hangs or still remembers "not there" holds nothing up. Mac Tweaks names the exact version it
+// uploaded (#auto=…): that address is new, so nobody can remember it as missing, and it answers a second after the upload.
+const made = (/^#auto=([0-9a-f]{40})$/.exec(location.hash) || [])[1], nap = (ms) => new Promise((r) => setTimeout(r, ms));
+let from = "";
 async function part(f, tries = 40, body = "arrayBuffer") {
-  for (let n = 0; n < tries; n++) {
-    for (const at of n % 2 ? [RAW, BASE] : [BASE, RAW]) try { const r = await fetch(at + f, { cache: n ? "no-store" : "no-cache" }); if (r.ok) return await r[body](); } catch {}
-    await new Promise((r) => setTimeout(r, 1500));
+  const places = [["site", BASE + f], ["repo", RAW + f]];
+  if (made) places.unshift(["version", RAW.replace("HEAD", made) + f], ["api", "https://api.github.com/repos/" + REPO + "/contents/" + f + "?ref=" + made, { Accept: "application/vnd.github.raw+json" }]);
+  for (let round = 0; round < 3; round++) {
+    let won = null, missing; const first = new Promise((r) => (missing = r));
+    const ask = async ([name, url, headers], i) => {
+      if (i) await Promise.race([first, nap(2500)]);      // the others only start when the first place doesn't have it, or takes too long
+      for (let n = 0; n < tries && !won; n++) {
+        const stop = new AbortController(), late = setTimeout(() => stop.abort(), 8000);
+        try {
+          const r = await fetch(url, { cache: n || round ? "no-store" : "no-cache", headers, signal: stop.signal });
+          if (r.ok && !won) { won = name; return r; }
+          stop.abort();
+        } catch {} finally { clearTimeout(late); }
+        if (!i) missing();
+        await nap(name === "api" ? 4000 : 1500);
+      }
+      throw new Error(f);
+    };
+    const r = await Promise.any(places.map(ask)).catch(() => { throw new Error(f); });
+    try { const b = await r[body](); from = won; return b; } catch {}      // cut off on the way: once more
   }
   throw new Error(f);
 }
@@ -476,7 +497,7 @@ if (phone) {
   if (auto) {
     const hand = $("hand"), line = hand.lastElementChild;
     hand.hidden = false;
-    (async () => { load(); await get?.catch(() => {}); line.textContent = file ? "Ready to share" : "The video didn't load"; })();
+    (async () => { const t = performance.now(); load(); await get?.catch(() => {}); line.textContent = file ? "Ready to share" : "The video didn't load"; if (file) hand.append(Object.assign(document.createElement("small"), { textContent: "from " + from + " in " + Math.round((performance.now() - t) / 100) / 10 + " s" })); })();
     hand.onclick = async () => { if (!file) return; try { await navigator.share({ files: [file] }); line.textContent = "Video saved"; } catch { line.textContent = "Ready to share"; } };
   }
 }

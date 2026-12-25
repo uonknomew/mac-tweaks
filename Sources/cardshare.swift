@@ -49,12 +49,13 @@ final class CardShare {
         let repo = Self.repo
         q.async {
             do {
+                self.hangUp(); self.call = self.dial()
                 let id = try self.page(clip, card, repo); self.waiting[id] = card
                 // Spotify was closed meanwhile: no half card stays online
-                self.q.asyncAfter(deadline: .now() + 600) { if self.waiting.removeValue(forKey: id) != nil { self.erase(id, repo); try? self.push(repo, "Unfinished card") } }
+                self.q.asyncAfter(deadline: .now() + 600) { if self.waiting.removeValue(forKey: id) != nil { self.hangUp(); self.erase(id, repo); try? self.push(repo, "Unfinished card") } }
                 DispatchQueue.main.async { done(.success(id)) }
                 try? self.push(repo, "Card " + id)              // no internet right now: the second part tries again
-            } catch { DispatchQueue.main.async { done(.failure(error)) } }
+            } catch { self.hangUp(); DispatchQueue.main.async { done(.failure(error)) } }
         }
     }
     func finish(_ id: String, _ sung: Sung, _ data: Data, toPhone: Bool, _ done: @escaping (Result<Answer, Error>) -> Void) {
@@ -82,7 +83,7 @@ final class CardShare {
     /// the recording was cancelled: take the page away again
     func drop(_ id: String) {
         let repo = Self.repo
-        q.async { guard self.waiting.removeValue(forKey: id) != nil else { return }; self.erase(id, repo); try? self.push(repo, "Cancelled card") }
+        q.async { guard self.waiting.removeValue(forKey: id) != nil else { return }; self.hangUp(); self.erase(id, repo); try? self.push(repo, "Cancelled card") }
     }
     /// a card that is already online, once more
     func again(_ id: String, toPhone: Bool, _ done: @escaping (Result<Answer, Error>) -> Void) {
@@ -99,6 +100,8 @@ final class CardShare {
         busy = true; step = "Putting it online…"
         let repo = Self.repo
         q.async {
+            if !toPhone { self.hangUp() }
+            defer { self.hangUp() }
             let r = Result { () throws -> Answer in
                 let url = try link(repo)
                 guard toPhone else { return Answer(url: url, phone: "") }
@@ -280,10 +283,31 @@ final class CardShare {
     // MARK: the iPhone
     private static let storyScript = Bundle.main.url(forResource: "phonestory", withExtension: "py")
     static var stories: Bool { storyScript != nil && IPhoneAudio.python() != nil }
+    // The script connects to the iPhone while Spotify still plays the lines (nothing shows on the phone yet), then waits for the card.
+    // Closing its input tells it that there won't be one.
+    private var call: (script: Process, put: Pipe, got: Pipe)?      // q
+    private func dial(_ first: [String: Any] = ["wait": true]) -> (script: Process, put: Pipe, got: Pipe)? {
+        guard let script = Self.storyScript, let python = IPhoneAudio.python(), let udid = UserDefaults.standard.string(forKey: "cardStoryPhone"), !udid.isEmpty else { return nil }
+        let p = Process(), put = Pipe(), got = Pipe()
+        p.executableURL = URL(fileURLWithPath: python); p.arguments = ["-I", "-B", script.path]
+        p.standardInput = put; p.standardOutput = got; p.standardError = FileHandle.nullDevice
+        _ = fcntl(put.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)      // a script that is gone already must not take Mac Tweaks with it
+        do { try p.run() } catch { return nil }
+        return Self.hand(first.merging(["udid": udid]) { $1 }, to: put) ? (p, put, got) : nil
+    }
+    private static func hand(_ o: [String: Any], to put: Pipe) -> Bool {
+        guard let d = try? JSONSerialization.data(withJSONObject: o) else { return false }
+        return (try? put.fileHandleForWriting.write(contentsOf: d + [10])) != nil
+    }
+    private func hangUp() {
+        guard let c = call else { return }
+        call = nil; try? c.put.fileHandleForWriting.close()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 15) { if c.script.isRunning { c.script.terminate() } }
+    }
     /// Only in the owner's own copy (Personal/story): makes the Instagram story on his iPhone, link sticker included, up to the button that posts it.
     private func story(_ url: String, _ repo: String) -> Answer? {
         let d = UserDefaults.standard, id = url.split(separator: "/").last.map { String($0) } ?? ""
-        guard let script = Self.storyScript, let python = IPhoneAudio.python() else { return nil }
+        guard Self.stories else { return nil }
         let page = (try? String(contentsOf: Self.folder(repo).appendingPathComponent(id + ".html"), encoding: .utf8)) ?? ""
         var words: [String] = []
         if let a = page.range(of: "type=\"application/json\">"), let b = page.range(of: "</script>", range: a.upperBound..<page.endIndex),
@@ -295,14 +319,14 @@ final class CardShare {
             guard let udid = Self.phones().compactMap({ $0["udid"] as? String }).first else { return nil }
             d.set(udid, forKey: "cardStoryPhone")
         }
-        let job: [String: Any] = ["udid": d.string(forKey: "cardStoryPhone") ?? "", "url": url, "text": "Tap to play the lyrics", "words": Array(words.prefix(60))]
-        guard var line = try? JSONSerialization.data(withJSONObject: job) else { return nil }
-        line.append(10)
-        let p = Process(), put = Pipe(), got = Pipe()
-        p.executableURL = URL(fileURLWithPath: python); p.arguments = ["-I", "-B", script.path]
-        p.standardInput = put; p.standardOutput = got; p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        put.fileHandleForWriting.write(line); try? put.fileHandleForWriting.close()
+        // the page asks for the video in exactly this version: GitHub can't have remembered that address as missing
+        let version = page.contains("/^#auto") ? (try? git(Self.folder(repo), ["rev-parse", "HEAD"], 5)) ?? "" : ""      // cards from before 6.1.2 don't know it
+        let job: [String: Any] = ["url": url, "version": version, "text": "Tap to play the lyrics", "words": Array(words.prefix(60))]
+        if call.map({ !$0.script.isRunning || !Self.hand(job, to: $0.put) }) ?? true {
+            hangUp(); call = dial(job)      // nothing is connected yet: the job goes along at once
+        }
+        guard let (p, put, got) = call else { return nil }
+        call = nil; try? put.fileHandleForWriting.close()
         let stop = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 170, execute: stop)
         var rest = Data(), error = "The iPhone didn't answer."
@@ -313,7 +337,7 @@ final class CardShare {
                 rest = Data(rest[(n + 1)...])
                 if let s = o["step"] as? String { say(s) }
                 if let e = o["error"] as? String { error = e }
-                if o["done"] as? Bool == true { error = "" }
+                if o["done"] as? Bool == true { error = ""; mtlog("card story: \(o["took"] as? String ?? "done")") }
             }
         }
         p.waitUntilExit(); stop.cancel()
