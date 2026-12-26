@@ -436,10 +436,10 @@ final class Shelf: NSObject, NSDraggingDestination, NSSearchFieldDelegate {
         guard !offscreen else { return }
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let sys = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(sys, 0.3)
             func ax(_ e: AXUIElement, _ a: String) -> CFTypeRef? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil }
             guard let f = ax(sys, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return }
             let e = f as! AXUIElement
+            AXUIElementSetMessagingTimeout(e, 0.3)
             var rect = CGRect.zero
             if let r = ax(e, kAXSelectedTextRangeAttribute) {
                 var out: CFTypeRef?
@@ -547,9 +547,9 @@ final class Shelf: NSObject, NSDraggingDestination, NSSearchFieldDelegate {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) {
             func ax(_ e: AXUIElement, _ a: String) -> CFTypeRef? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil }
             let sys = AXUIElementCreateSystemWide()
-            AXUIElementSetMessagingTimeout(sys, 0.5)
             var hit: AXUIElement?
             guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(top - p.y), &hit) == .success, var e = hit else { return }
+            AXUIElementSetMessagingTimeout(e, 0.5)
             var field: AXUIElement?
             for _ in 0..<10 {
                 let role = ax(e, kAXRoleAttribute) as? String ?? ""

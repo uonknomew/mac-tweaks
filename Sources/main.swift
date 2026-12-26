@@ -82,8 +82,10 @@ func axAttr(_ e: AXUIElement, _ a: String) -> AnyObject? {
 final class MissionKeys {
     let sys = AXUIElementCreateSystemWide()
 
+    /// Where ⌘Q/⌘W look up what is under the pointer: never the main thread, which may be busy just when it matters.
+    private let lookup = DispatchQueue(label: "com.uonknomew.mactweaks.hover-target", qos: .userInteractive, attributes: .concurrent)
+
     func start() {
-        AXUIElementSetMessagingTimeout(sys, 0.15)
         InputHub.shared.watch(.session, order: 60, [.keyDown, .otherMouseDown, .otherMouseUp]) { [unowned self] type, event in
             (type == .keyDown ? handle(event) : middle(event)) ? nil : event
         }
@@ -135,10 +137,12 @@ final class MissionKeys {
             return false
         case 12, 13:                                                         // Q, W
             guard Feature.on("hoverQuit"), !FrontApp.playing else { return false }
-            return InputHub.shared.ask(0.06) { [self] in
-                guard let t = target(at: p) else { return nil }
-                return { self.perform(t, code) }
-            }
+            // Asking the main thread let the key through to the app in front whenever it was late: wrong app quit.
+            let found = Shared<Target?>(nil), done = DispatchSemaphore(value: 0)
+            lookup.async { [self] in found.value = target(at: p); done.signal() }
+            guard done.wait(timeout: .now() + 0.25) == .success, let t = found.value else { return false }
+            InputHub.onMain { self.perform(t, code) }
+            return true
         default: return false
         }
     }
@@ -162,8 +166,7 @@ final class MissionKeys {
     /// Mission Control thumbnail (WindowManager, "<bundle>.space.N" button inside "mc.display") or
     /// Cmd+Tab switcher icon (Dock, button inside the AXProcessSwitcherList).
     func target(at p: CGPoint) -> Target? {
-        var el: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(sys, Float(p.x), Float(p.y), &el) == .success, var e = el else { return nil }
+        guard var e = element(at: p) else { return nil }
         var pid: pid_t = 0; AXUIElementGetPid(e, &pid)
         let owner = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
         guard owner == "com.apple.WindowManager" || owner == "com.apple.dock" else { return nil }
@@ -197,6 +200,24 @@ final class MissionKeys {
             e = par as! AXUIElement
         }
         return nil
+    }
+
+    /// Hit-testing one of this app's own windows runs AppKit on the calling thread, and the caller may not be the main
+    /// one: over such a window only the two apps that can own a target are asked.
+    private func element(at p: CGPoint) -> AXUIElement? {
+        func hit(_ root: AXUIElement) -> AXUIElement? {
+            var el: AXUIElement?
+            return AXUIElementCopyElementAtPosition(root, Float(p.x), Float(p.y), &el) == .success ? el : nil
+        }
+        let own = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []).contains { w in
+            guard w[kCGWindowOwnerPID as String] as? pid_t == getpid(), (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b) else { return false }
+            return r.contains(p)
+        }
+        if !own { return hit(sys) }
+        return ["com.apple.WindowManager", "com.apple.dock"].lazy.compactMap { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).first.flatMap { hit(AXUIElementCreateApplication($0.processIdentifier)) }
+        }.first
     }
 
     /// ⌘W on a Dock icon: press the close button of each of the app's windows (hide it only if it has none).
@@ -501,6 +522,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         termination.setEventHandler { NSApp.terminate(nil) }
         termination.resume()
         terminationSignal = termination
+        // The default for every Accessibility call in this app. Set here and nowhere else: on the system-wide element it
+        // is process-wide, and a feature that lowered it made other features' window calls time out.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         FrontApp.start()
         microphone.start()
         appSwitcher.onScreenshotKey = { [weak self] event in self?.screenshotPlacement.observeShortcut(event) }

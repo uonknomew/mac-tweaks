@@ -129,7 +129,8 @@ final class CursorAppSwitcher: NSObject {
         }
     }
 
-    private var focusRequest = UUID()
+    private let latestFocus = Shared(UUID())      // `focusRequest`, for the window-raising queue
+    private var focusRequest = UUID() { didSet { latestFocus.value = focusRequest } }
     private var missingCommandSince: CFTimeInterval?
     private var started = false
 
@@ -250,6 +251,31 @@ final class CursorAppSwitcher: NSObject {
         }
         mtlog("app switcher: \(enabled ? "cursor-following panel" : "Apple’s panel") ready, screen capture \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")")
         MainStallWatch.start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.warmUp() }
+    }
+
+    /// The first panel of a launch took several times as long as the later ones (cold icons and glass): make one, unseen.
+    private func warmUp() {
+        guard enabled, session == nil, let screen = NSScreen.main else { return }
+        let panel = makePanel(NSRect(x: screen.frame.midX - 100, y: screen.frame.midY - 50, width: 200, height: 100))
+        panel.ignoresMouseEvents = true
+        panel.hasShadow = false
+        panel.alphaValue = 0
+        let canvas = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            let icon = NSImageView(frame: NSRect(x: 0, y: 0, width: 90, height: 90))
+            icon.image = app.icon
+            canvas.addSubview(icon)
+        }
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView(frame: canvas.frame)
+            glass.style = .clear
+            glass.contentView = canvas
+            panel.contentView = glass
+        } else { panel.contentView = canvas }
+        panel.orderFrontRegardless()
+        CATransaction.flush()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { panel.orderOut(nil) }
     }
 
     private static let panelKeys: Set<Int> = [kVK_Tab, kVK_LeftArrow, kVK_UpArrow, kVK_ANSI_Grave, kVK_RightArrow, kVK_DownArrow, kVK_Escape,
@@ -299,7 +325,10 @@ final class CursorAppSwitcher: NSObject {
         guard let copy = event.copy() else { return }
         open = leaves
         gate.with { $0.sent += 1 }
+        let sent = CACurrentMediaTime()
         InputHub.onMain { [self] in
+            let late = CACurrentMediaTime() - sent
+            if late > 0.1 { mtlog("app switcher: key handled \(Int(late * 1000)) ms late") }
             handle(copy)
             gate.with { $0.sent -= 1 }
         }
@@ -1045,20 +1074,17 @@ final class CursorAppSwitcher: NSObject {
         let direct = !clicked && !engaged && snapshot.selection.index == 1
         let quickFlip = !clicked && engaged && snapshot.selection.index == 1 && CACurrentMediaTime() - openedAt < 0.4
         if direct {
-            // Build the compact swap one run-loop turn later, never inside the event tap callback: a slow callback (cold app icons, glass views)
-            // makes macOS disable the tap, and ⌘Tab then falls through to Apple's own switcher.
-            let kept = snapshot
+            // Built and started before the switch itself: put off to a later turn, a busy Mac showed the swap long after the
+            // other app was already there. (`commit` runs on the main thread's own turn, never inside an event tap.)
             dismiss()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.session == nil, self.focusRequest == request, !app.isTerminated else { return }
-                self.flipping = true
-                self.session = kept
-                self.suppressOpenReveal = true
-                self.render()
-                self.suppressOpenReveal = false
-                self.dismiss(.flip, direct: true)
-                self.flipping = false
-            }
+            flipping = true
+            session = snapshot
+            suppressOpenReveal = true
+            render()
+            suppressOpenReveal = false
+            dismiss(.flip, direct: true)
+            flipping = false
+            CATransaction.flush()
         } else {
             dismiss(quickFlip ? .flip : .commit)
         }
@@ -1073,7 +1099,10 @@ final class CursorAppSwitcher: NSObject {
                               displays: [SwitcherDisplay], request: UUID, attempt: Int, moveWindow: Bool, anchor: CGPoint?) {
         guard focusRequest == request, !app.isTerminated else { return }
         let element = AXUIElementCreateApplication(app.processIdentifier)
-        windows.async { [weak self] in
+        let latest = latestFocus
+        // This app's own windows (Settings) are AppKit's, so their calls belong on the main thread.
+        (app.processIdentifier == getpid() ? DispatchQueue.main : windows).async { [weak self] in
+            guard latest.value == request else { return }
             AXUIElementSetMessagingTimeout(element, 0.12)
             let preferred = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { key -> AXUIElement? in
                 guard let value = axAttr(element, key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
@@ -1084,16 +1113,21 @@ final class CursorAppSwitcher: NSObject {
                 (axAttr($0, kAXSubroleAttribute) as? String) != "AXFloatingWindow"
             }
             let window = candidates.first { (axAttr($0, kAXMinimizedAttribute) as? Bool) != true } ?? candidates.first
+            var raised = false
+            if let window {
+                // a slow app can take long enough that another switch has been made meanwhile: check before every change
+                if latest.value == request, (axAttr(window, kAXMinimizedAttribute) as? Bool) == true {
+                    AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                if latest.value == request, !app.isActive { _ = app.activate(options: []) }
+                if latest.value == request { AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue) }
+                raised = latest.value == request && AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
+                    && (axAttr(window, kAXMinimizedAttribute) as? Bool) != true
+            }
             DispatchQueue.main.async {
                 guard let self, self.focusRequest == request, !app.isTerminated else { return }
                 if let window {
-                    if (axAttr(window, kAXMinimizedAttribute) as? Bool) == true {
-                        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-                    }
-                    if !app.isActive { _ = app.activate(options: []) }
-                    AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-                    let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                    if raised == .success && app.isActive && (axAttr(window, kAXMinimizedAttribute) as? Bool) != true {
+                    if raised && app.isActive {
                         if moveWindow { self.place(app, on: target, connectedDisplays: displays, selected: window) } else { self.pointCursor(at: window, app: app, anchor: anchor) }
                         return
                     }
@@ -1777,7 +1811,6 @@ private final class NativeSwitchSelection: NSObject {
     private var destination: SwitcherDestination<SwitcherDisplay>?
     private var releasedTarget: SwitcherDisplay?
     private let system = AXUIElementCreateSystemWide()
-    private let clickTimeout: Float = 0.08
     private var originApp: pid_t?
     private var currentTarget: NSRunningApplication?
     private var commandUp = false
@@ -1792,7 +1825,6 @@ private final class NativeSwitchSelection: NSObject {
     func start() {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activated(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        AXUIElementSetMessagingTimeout(system, clickTimeout)
     }
 
     func reset() {
